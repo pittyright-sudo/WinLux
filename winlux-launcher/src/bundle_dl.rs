@@ -271,10 +271,48 @@ fn run_ps(script: &str) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// Strips PowerShell exception boilerplate (`At line:...`, `+ ...`, `CategoryInfo`, etc.)
+/// so download banners display a single clean, actionable error message.
+pub(crate) fn clean_ps_download_error(raw: &str) -> String {
+    let mut kept = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty()
+            || t.starts_with("At line:")
+            || t.starts_with("+ ")
+            || t == "+"
+            || t.starts_with("CategoryInfo")
+            || t.starts_with("FullyQualifiedErrorId")
+        {
+            continue;
+        }
+        kept.push(t);
+    }
+    if kept.is_empty() {
+        raw.trim().to_string()
+    } else {
+        kept.join(" ")
+    }
+}
+
+/// Returns true for transient HTTP/network failures that may resolve on retry
+/// (e.g., 404 while GitHub Releases is still finishing an asset replacement upload).
+pub(crate) fn is_transient_http_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("(404)")
+        || lower.contains("(500)")
+        || lower.contains("(502)")
+        || lower.contains("(503)")
+        || lower.contains("(504)")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("connection was closed")
+}
+
 #[cfg(windows)]
 fn fetch_utf8_url(url: &str) -> anyhow::Result<String> {
     let escaped = url.replace('\'', "''");
-    run_ps(&format!(
+    let script = format!(
         "$ErrorActionPreference = 'Stop'\n\
          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\n\
          $req = [System.Net.HttpWebRequest]::Create('{escaped}')\n\
@@ -293,7 +331,25 @@ fn fetch_utf8_url(url: &str) -> anyhow::Result<String> {
            if ($sr) {{ $sr.Dispose() }}\n\
            if ($resp) {{ $resp.Close() }}\n\
          }}"
-    ))
+    );
+    let backoffs = [3u64, 6, 10];
+    let max_attempts = backoffs.len() + 1;
+    let mut last_err = String::new();
+    for attempt in 0..max_attempts {
+        match run_ps(&script) {
+            Ok(body) => return Ok(body),
+            Err(e) => {
+                let raw = format!("{e:#}");
+                last_err = clean_ps_download_error(&raw);
+                if attempt < backoffs.len() && is_transient_http_error(&raw) {
+                    thread::sleep(std::time::Duration::from_secs(backoffs[attempt]));
+                    continue;
+                }
+                anyhow::bail!("{last_err}");
+            }
+        }
+    }
+    anyhow::bail!("{last_err}")
 }
 
 #[cfg(windows)]
@@ -663,185 +719,229 @@ fn stream_download_asset(
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let tmp_path = tmp_path_for(final_path);
-    if tmp_path.is_file() {
-        clear_readonly(&tmp_path);
-        let _ = remove_file_with_retry(&tmp_path);
-    }
+    let backoffs = [3u64, 6, 10];
+    let max_attempts = backoffs.len() + 1;
 
-    let escaped_url = url.replace('\'', "''");
-    let escaped_tmp = tmp_path.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "$ErrorActionPreference = 'Stop'\n\
-         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\n\
-         $req = [System.Net.HttpWebRequest]::Create('{escaped_url}')\n\
-         $req.Method = 'GET'\n\
-         $req.UserAgent = 'WinLux-ConverterDownloader'\n\
-         $req.CachePolicy = [System.Net.Cache.RequestCacheLevel]::Reload\n\
-         $req.Timeout = 30000\n\
-         $req.ReadWriteTimeout = 60000\n\
-         $req.AllowAutoRedirect = $true\n\
-         $resp = $null; $in = $null; $out = $null\n\
-         try {{\n\
-           $resp = $req.GetResponse()\n\
-           $total = [int64]$resp.ContentLength\n\
-           $in = $resp.GetResponseStream()\n\
-           $out = [System.IO.File]::Create('{escaped_tmp}')\n\
-           $buf = New-Object byte[] 1048576\n\
-           $written = [int64]0\n\
-           $sw = [System.Diagnostics.Stopwatch]::StartNew()\n\
-           $lastEmit = [int64]-150\n\
-           while (($n = $in.Read($buf, 0, $buf.Length)) -gt 0) {{\n\
-             $out.Write($buf, 0, $n)\n\
-             $written += $n\n\
-             $ms = $sw.ElapsedMilliseconds\n\
-             if (($ms - $lastEmit) -ge 120) {{\n\
-               $lastEmit = $ms\n\
-               [Console]::Out.WriteLine(\"PROGRESS:${{written}}:${{total}}\")\n\
-               [Console]::Out.Flush()\n\
-             }}\n\
-           }}\n\
-           [Console]::Out.WriteLine(\"PROGRESS:${{written}}:${{total}}\")\n\
-           [Console]::Out.Flush()\n\
-         }} finally {{\n\
-           if ($out) {{ $out.Dispose() }}\n\
-           if ($in) {{ $in.Dispose() }}\n\
-           if ($resp) {{ $resp.Close() }}\n\
-         }}"
-    );
-
-    let mut child = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            &script,
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| anyhow::anyhow!("Failed to launch PowerShell stream downloader: {e}"))?;
-
-    let written_atomic = Arc::new(AtomicU64::new(0));
-    let file_total_atomic = Arc::new(AtomicU64::new(0));
-    let w_ref = Arc::clone(&written_atomic);
-    let t_ref = Arc::clone(&file_total_atomic);
-    let stdout_handle = child.stdout.take().map(|out| {
-        thread::spawn(move || {
-            let reader = BufReader::new(out);
-            for line in reader.lines().map_while(Result::ok) {
-                if let Some(rest) = line.trim().strip_prefix("PROGRESS:") {
-                    let mut p = rest.split(':');
-                    if let Some(v) = p.next().and_then(|s| s.parse::<u64>().ok()) {
-                        w_ref.store(v, Ordering::Relaxed);
-                    }
-                    if let Some(t) = p.next().and_then(|s| s.parse::<i64>().ok()) {
-                        if t > 0 {
-                            t_ref.store(t as u64, Ordering::Relaxed);
-                        }
-                    }
-                }
-            }
-        })
-    });
-
-    let stderr_handle = child.stderr.take().map(|mut err| {
-        thread::spawn(move || {
-            let mut s = String::new();
-            let _ = err.read_to_string(&mut s);
-            s
-        })
-    });
-
-    let mut last_bytes = 0u64;
-    let mut last_time = Instant::now();
-    let mut ema_bps = 0.0_f64;
-
-    loop {
+    for attempt in 0..max_attempts {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            if let Some(h) = stdout_handle {
-                let _ = h.join();
-            }
             let _ = remove_file_with_retry(&tmp_path);
             return Ok(None);
         }
+        if tmp_path.is_file() {
+            clear_readonly(&tmp_path);
+            let _ = remove_file_with_retry(&tmp_path);
+        }
 
-        let cur_written = written_atomic.load(Ordering::Relaxed);
-        let cur_file_total = file_total_atomic.load(Ordering::Relaxed);
-        let agg_done = completed_before.saturating_add(cur_written);
-        let agg_total = total_bundle_bytes.max(agg_done).max(cur_file_total);
+        let escaped_url = url.replace('\'', "''");
+        let escaped_tmp = tmp_path.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'\n\
+             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\n\
+             $req = [System.Net.HttpWebRequest]::Create('{escaped_url}')\n\
+             $req.Method = 'GET'\n\
+             $req.UserAgent = 'WinLux-ConverterDownloader'\n\
+             $req.CachePolicy = [System.Net.Cache.RequestCacheLevel]::Reload\n\
+             $req.Timeout = 30000\n\
+             $req.ReadWriteTimeout = 60000\n\
+             $req.AllowAutoRedirect = $true\n\
+             $resp = $null; $in = $null; $out = $null\n\
+             try {{\n\
+               $resp = $req.GetResponse()\n\
+               $total = [int64]$resp.ContentLength\n\
+               $in = $resp.GetResponseStream()\n\
+               $out = [System.IO.File]::Create('{escaped_tmp}')\n\
+               $buf = New-Object byte[] 1048576\n\
+               $written = [int64]0\n\
+               $sw = [System.Diagnostics.Stopwatch]::StartNew()\n\
+               $lastEmit = [int64]-150\n\
+               while (($n = $in.Read($buf, 0, $buf.Length)) -gt 0) {{\n\
+                 $out.Write($buf, 0, $n)\n\
+                 $written += $n\n\
+                 $ms = $sw.ElapsedMilliseconds\n\
+                 if (($ms - $lastEmit) -ge 120) {{\n\
+                   $lastEmit = $ms\n\
+                   [Console]::Out.WriteLine(\"PROGRESS:${{written}}:${{total}}\")\n\
+                   [Console]::Out.Flush()\n\
+                 }}\n\
+               }}\n\
+               [Console]::Out.WriteLine(\"PROGRESS:${{written}}:${{total}}\")\n\
+               [Console]::Out.Flush()\n\
+             }} finally {{\n\
+               if ($out) {{ $out.Dispose() }}\n\
+               if ($in) {{ $in.Dispose() }}\n\
+               if ($resp) {{ $resp.Close() }}\n\
+             }}"
+        );
 
-        let now = Instant::now();
-        let dt = now.duration_since(last_time).as_secs_f64();
-        if dt >= 0.15 {
-            let inst = cur_written.saturating_sub(last_bytes) as f64 / dt;
-            ema_bps = if ema_bps <= 0.0 {
-                inst
+        let mut child = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &script,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("Failed to launch PowerShell stream downloader: {e}"))?;
+
+        let written_atomic = Arc::new(AtomicU64::new(0));
+        let file_total_atomic = Arc::new(AtomicU64::new(0));
+        let w_ref = Arc::clone(&written_atomic);
+        let t_ref = Arc::clone(&file_total_atomic);
+        let stdout_handle = child.stdout.take().map(|out| {
+            thread::spawn(move || {
+                let reader = BufReader::new(out);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(rest) = line.trim().strip_prefix("PROGRESS:") {
+                        let mut p = rest.split(':');
+                        if let Some(v) = p.next().and_then(|s| s.parse::<u64>().ok()) {
+                            w_ref.store(v, Ordering::Relaxed);
+                        }
+                        if let Some(t) = p.next().and_then(|s| s.parse::<i64>().ok()) {
+                            if t > 0 {
+                                t_ref.store(t as u64, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            })
+        });
+
+        let stderr_handle = child.stderr.take().map(|mut err| {
+            thread::spawn(move || {
+                let mut s = String::new();
+                let _ = err.read_to_string(&mut s);
+                s
+            })
+        });
+
+        let mut last_bytes = 0u64;
+        let mut last_time = Instant::now();
+        let mut ema_bps = 0.0_f64;
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                let _ = remove_file_with_retry(&tmp_path);
+                return Ok(None);
+            }
+
+            let cur_written = written_atomic.load(Ordering::Relaxed);
+            let cur_file_total = file_total_atomic.load(Ordering::Relaxed);
+            let agg_done = completed_before.saturating_add(cur_written);
+            let agg_total = total_bundle_bytes.max(agg_done).max(cur_file_total);
+
+            let now = Instant::now();
+            let dt = now.duration_since(last_time).as_secs_f64();
+            if dt >= 0.15 {
+                let inst = cur_written.saturating_sub(last_bytes) as f64 / dt;
+                ema_bps = if ema_bps <= 0.0 {
+                    inst
+                } else {
+                    0.25 * inst + 0.75 * ema_bps
+                };
+                last_bytes = cur_written;
+                last_time = now;
+            }
+
+            let dl_ratio = if agg_total > 0 {
+                (agg_done as f32 / agg_total as f32).clamp(0.0, 1.0)
             } else {
-                0.25 * inst + 0.75 * ema_bps
+                0.0
             };
-            last_bytes = cur_written;
-            last_time = now;
+            let overall_frac = 0.03 + dl_ratio * 0.87;
+            let eta_secs = if ema_bps > 1024.0 && agg_total > agg_done {
+                Some(((agg_total - agg_done) as f64 / ema_bps).ceil() as u64)
+            } else {
+                None
+            };
+
+            let _ = tx.send(BundleDlEvent::Progress(BundleDlStats {
+                stage: BundleDlStage::Downloading,
+                overall_frac,
+                downloaded_bytes: agg_done,
+                total_bytes: agg_total,
+                speed_bps: ema_bps,
+                eta_secs,
+                current_file: asset_name.to_string(),
+                parts_done,
+                parts_total,
+                detail: detail.to_string(),
+            }));
+
+            if child.try_wait()?.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
         }
 
-        let dl_ratio = if agg_total > 0 {
-            (agg_done as f32 / agg_total as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let overall_frac = 0.03 + dl_ratio * 0.87;
-        let eta_secs = if ema_bps > 1024.0 && agg_total > agg_done {
-            Some(((agg_total - agg_done) as f64 / ema_bps).ceil() as u64)
-        } else {
-            None
-        };
-
-        let _ = tx.send(BundleDlEvent::Progress(BundleDlStats {
-            stage: BundleDlStage::Downloading,
-            overall_frac,
-            downloaded_bytes: agg_done,
-            total_bytes: agg_total,
-            speed_bps: ema_bps,
-            eta_secs,
-            current_file: asset_name.to_string(),
-            parts_done,
-            parts_total,
-            detail: detail.to_string(),
-        }));
-
-        if child.try_wait()?.is_some() {
-            break;
+        let status = child.wait()?;
+        if let Some(h) = stdout_handle {
+            let _ = h.join();
         }
-        thread::sleep(Duration::from_millis(100));
-    }
+        let stderr = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
 
-    let status = child.wait()?;
-    if let Some(h) = stdout_handle {
-        let _ = h.join();
-    }
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+        if status.success() {
+            promote_file(&tmp_path, final_path)?;
+            let final_size = std::fs::metadata(final_path).map(|m| m.len()).unwrap_or(0);
+            return Ok(Some(final_size));
+        }
 
-    if !status.success() {
         let _ = remove_file_with_retry(&tmp_path);
-        let d = stderr.trim();
+        if attempt < backoffs.len() && is_transient_http_error(&stderr) {
+            let retry_frac = if total_bundle_bytes > 0 {
+                0.03 + (completed_before as f32 / total_bundle_bytes as f32).clamp(0.0, 1.0) * 0.87
+            } else {
+                0.05
+            };
+            let _ = tx.send(BundleDlEvent::Progress(BundleDlStats {
+                stage: BundleDlStage::Connecting,
+                overall_frac: retry_frac,
+                downloaded_bytes: completed_before,
+                total_bytes: total_bundle_bytes,
+                speed_bps: 0.0,
+                eta_secs: None,
+                current_file: asset_name.to_string(),
+                parts_done,
+                parts_total,
+                detail: format!(
+                    "Server is publishing update — retrying {asset_name} (attempt {}/{max_attempts})...",
+                    attempt + 2
+                ),
+            }));
+            let total_wait_ms = backoffs[attempt] * 1000;
+            let mut waited_ms = 0u64;
+            while waited_ms < total_wait_ms {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                thread::sleep(Duration::from_millis(200));
+                waited_ms += 200;
+            }
+            continue;
+        }
+
+        let cleaned = clean_ps_download_error(&stderr);
         anyhow::bail!(
             "{}",
-            if d.is_empty() {
+            if cleaned.is_empty() {
                 format!("Failed downloading {asset_name}.")
             } else {
-                d.to_string()
+                cleaned
             }
         );
     }
 
-    promote_file(&tmp_path, final_path)?;
-    let final_size = std::fs::metadata(final_path).map(|m| m.len()).unwrap_or(0);
-    Ok(Some(final_size))
+    anyhow::bail!("Failed downloading {asset_name}.")
 }
 
 #[cfg(windows)]
@@ -1078,6 +1178,25 @@ mod tests {
         assert!(compare_converter_sums(a, a));
         assert!(!compare_converter_sums(a, b));
         assert!(!compare_converter_sums("", a));
+    }
+
+    #[test]
+    fn clean_ps_download_error_strips_boilerplate() {
+        let raw = "Exception calling \"GetResponse\" with \"0\" argument(s): \"The remote server returned an error: (404) Not Found.\"\n\
+                   At line:12 char:1\n\
+                   + $resp = $req.GetResponse()\n\
+                   + ~~~~~~~~~~~~~~~~~~~~~~~~~~\n\
+                       + CategoryInfo          : NotSpecified: (:) [], ParentContainsErrorRecordException\n\
+                       + FullyQualifiedErrorId : WebException";
+        assert_eq!(
+            clean_ps_download_error(raw),
+            "Exception calling \"GetResponse\" with \"0\" argument(s): \"The remote server returned an error: (404) Not Found.\""
+        );
+        assert!(is_transient_http_error(raw));
+        assert!(is_transient_http_error("The remote server returned an error: (503) Server Unavailable."));
+        assert!(is_transient_http_error("The operation has timed out."));
+        assert!(is_transient_http_error("The underlying connection was closed: An unexpected error occurred."));
+        assert!(!is_transient_http_error("Access is denied. (os error 5)"));
     }
 
     #[cfg(windows)]

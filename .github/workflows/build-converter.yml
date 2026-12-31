@@ -107,5 +107,8 @@ jobs:
           gh release upload "$TAG" -R "${{ github.repository }}" --clobber \
             "$PWD/out-converter/vmlinuz-converter" \
             "$PWD/out-converter/initramfs-converter.img" \
-            "$PWD/out-converter/winlux-grubx64.efi" \
+            "$PWD/out-converter/winlux-grubx64.efi"
+
+          # Publish SHA256SUMS.txt last so clients never see a new manifest before the binaries finish uploading
+          gh release upload "$TAG" -R "${{ github.repository }}" --clobber \
             "$PWD/out-converter/SHA256SUMS.txt"
