@@ -4,7 +4,7 @@
 
 **For errors related to disk please run chkdsk C: /f and fix disk issues before booting**
 
-**UPDATE: Currently only Cachy OS is tested. Cachy OS Apps, GPU drivers installed automatically after first boot. Use CachyOS Hello app to install first updates, gaming drivers before using the system.**
+**UPDATE: Currently only Cachy OS is tested. Cachy OS Apps, GPU drivers installed automatically after first boot. Use CachyOS Hello app to install more tweaks and gaming drivers.**
 
 WinLux lets you install and boot full, **100% persistent** Linux distributions directly from your Windows PC using **any official Linux `.iso`** downloaded straight from its upstream website — with **zero repartitioning**, **zero hosted third-party distro images**, and a dedicated **Windows Desktop icon** for each distro.
 
