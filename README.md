@@ -21,6 +21,8 @@ Double-click a distro's Desktop icon to perform a one-shot UEFI reboot directly 
 | ![WinLux Persistent ISO and Converter](assets/screenshots/converter.png) | ![WinLux Storage and Account Configuration](assets/screenshots/configure.png) |
 | **Review & Pre-flight Checklist** | **Two-Step Confirmed Uninstall** |
 | ![WinLux Review and Pre-flight Checklist](assets/screenshots/review.png) | ![WinLux Two-Step Confirmed Uninstall](assets/screenshots/uninstall.png) |
+| **Alpine Converter (One-Time First-Boot Setup)** | **Converter Error & Quick Fixes Screen** |
+| ![WinLux Alpine Converter Boot Screen](assets/screenshots/converter-boot.png) | ![WinLux Alpine Converter Error Screen](assets/screenshots/converter-error.png) |
 
 <details>
 <summary><strong>More Screenshots: Settings, System Health & Built-in FAQ</strong></summary>
@@ -215,9 +217,9 @@ MIT — see [LICENSE](LICENSE).
 
 ---
 
-## Distro Support & Assurance Progress
+## Distro Support & Testing Progress
 
-| Rank | Distro | Family | Readiness | Assurance Level | What Is Actually Verified |
+| Rank | Distro | Family | Readiness | Testing Status | What Is Actually Verified |
 | :---: | :--- | :--- | :--- | :--- | :--- |
 | **1** | **CachyOS** *(Recommended)* | `arch` | `██████████` 100% | **High (Bare-Metal + QEMU CI)** | Verified on real hardware (incl. **NVIDIA RTX 5050 Blackwell**, **AMD RX 9070**, and **RTX 5070 Ti** offline-update flow), `sudo`, RTC clock, `winlux-sync-boot`, and dangling `archiso.conf` preset cleanup. |
 | **2** | **Ubuntu 24.04 LTS** | `debian` | `████████░░` 80% | **Medium-High (QEMU CI)** | Layered `minimal.squashfs` + `minimal.standard.live.squashfs` kernel/module merge, `initramfs-tools`, `sudo`, RTC clock, and persistent reboot verified in QEMU CI. Needs more bare-metal GPU/Wi-Fi reports. |
