@@ -3610,6 +3610,67 @@ impl WinLuxApp {
                                 ui.add_space(2.0);
                             });
                     }
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Possible Errors & Fixes")
+                            .size(13.5)
+                            .strong()
+                            .color(COL_WARNING),
+                    );
+                    ui.add_space(4.0);
+                    let error_fixes = [
+                        (
+                            "NTFS mount refused / dirty drive",
+                            "Cause: Windows Fast Startup, hibernation, or a dirty volume (chkdsk flag). WinLux never force-mounts dirty NTFS or deletes hiberfil.sys.\nFix: Run `powercfg /h off` and `chkdsk <drive>: /f` in Admin CMD, then perform a full Shutdown (not Restart/Hibernate).",
+                        ),
+                        (
+                            "Drive not found in converter",
+                            "Cause: BitLocker encryption or Intel VMD/RAID hiding NVMe drives from Alpine.\nFix: Decrypt/suspend BitLocker, or switch SATA/NVMe from VMD/RAID to AHCI in BIOS/UEFI.",
+                        ),
+                        (
+                            "I/O read error / uncompress failed",
+                            "Cause: Corrupt .iso download, failing USB stick/cable, or dirty NTFS backing file.\nFix: Re-download the .iso, verify its SHA-256 checksum, and prefer an internal SSD over a USB hub/stick.",
+                        ),
+                        (
+                            "No space left on device",
+                            "Cause: Target .img too small for the extracted rootfs (especially CachyOS, Fedora, or Nobara gaming stacks).\nFix: Increase Storage Size in Step 2 (recommended: 32-40+ GiB).",
+                        ),
+                        (
+                            "Black screen or hang after GPU driver update",
+                            "Cause: Replacing GPU drivers while the old kernel module is still loaded.\nFix: CachyOS now uses an offline-update restart flow (systemd.offline-updates) automatically. On other distros, avoid killing the display manager during driver upgrades.",
+                        ),
+                        (
+                            "Clock wrong when switching Windows <-> Linux",
+                            "Cause: Windows RTC mode (RealTimeIsUniversal) mismatch.\nFix: WinLux auto-detects Windows RTC mode when Linux uses the detected Windows timezone.",
+                        ),
+                        (
+                            "Secure Boot blocks grubx64.efi",
+                            "Cause: Unsigned WinLux bootloader rejected by UEFI firmware.\nFix: Disable Secure Boot in your PC's UEFI/BIOS settings.",
+                        ),
+                        (
+                            "mkinitcpio -P fails on Arch / CachyOS",
+                            "Cause: Dangling live-ISO *.preset pointing to the stripped archiso.conf.\nFix: Automatically removed for all new Arch/CachyOS installs. On older installs, remove the stale preset referencing archiso.conf and run `sudo mkinitcpio -P`.",
+                        ),
+                        (
+                            "Converter download returns 404 or fails",
+                            "Cause: Transient GitHub release asset replacement or network hiccup.\nFix: WinLux automatically retries transient 404/5xx/timeouts. Click Update Converter again, or check firewall access to github.com and release-assets.githubusercontent.com.",
+                        ),
+                    ];
+                    for (symptom, fix) in error_fixes {
+                        egui::CollapsingHeader::new(
+                            RichText::new(symptom).size(12.5).color(COL_TEXT),
+                        )
+                        .id_salt(format!("err_{symptom}"))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(fix).size(12.0).color(COL_MUTED))
+                                    .wrap(),
+                            );
+                            ui.add_space(2.0);
+                        });
+                    }
                 });
 
                 ui.add_space(10.0);

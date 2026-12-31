@@ -103,15 +103,21 @@ Double-click a distro's Desktop icon to perform a one-shot UEFI reboot directly 
 
 ---
 
-## Troubleshooting
+## Troubleshooting — Possible Errors & Fixes
 
-| Issue | Likely Cause | Fix |
+| Symptom / Error | Likely Cause | Fix |
 | :--- | :--- | :--- |
-| Boot blocked / "Invalid signature" on startup | Secure Boot is still enabled | Enter UEFI/BIOS and set **Secure Boot → Disabled** |
-| Linux mounts Windows drive read-only / refuses | Windows Fast Startup left NTFS dirty | Boot Windows → WinLux **Settings & Tools → Disable Fast Startup** (or `powercfg /h off`) and run `chkdsk C:` |
-| First-boot conversion hits an error | Unsupported/corrupt `.iso` or low disk space | Check `<InstallDir>\convert.log` on Windows for the exact message and verify the `.iso` checksum |
-| Desktop icon missing or broken | OneDrive moved Desktop or shortcut deleted | Open WinLux → **Installed Distros** → click **Desktop Icon** to recreate it |
-| Want to verify download integrity | Best practice before running elevated binary | Run `Get-FileHash -Algorithm SHA256 .\WinLux.exe` in PowerShell and compare to `SHA256SUMS.txt` |
+| **NTFS mount refused / dirty drive** | Windows Fast Startup, hibernation, or dirty volume (`chkdsk` flag). WinLux deliberately refuses `rw,force` and `remove_hiberfile`. | Run `powercfg /h off` and `chkdsk <drive>: /f` in Admin CMD, then perform a **full Shutdown** (not Restart/Hibernate). |
+| **Drive not found in converter** | BitLocker encryption or **Intel VMD / RAID** storage controller mode hiding NVMe drives from Alpine. | Decrypt/suspend BitLocker, or switch SATA/NVMe from **VMD/RAID → AHCI** in BIOS/UEFI. |
+| **`I/O read error` / `uncompress failed`** | Corrupt `.iso` download, failing USB stick/cable, or dirty NTFS backing file. | Re-download the `.iso`, verify its SHA-256 checksum, and prefer an internal SSD over a USB hub/stick. |
+| **`No space left on device`** | Target `.img` too small for extracted rootfs (esp. Fedora/Nobara/CachyOS gaming stacks). | Increase **Storage Size** in WinLux Step 2 (recommended: **32–40+ GiB**). |
+| **Black screen / hang after GPU update** | Live driver replacement while old NVIDIA kernel module is loaded, or missing firmware. | Now solved for CachyOS via the `systemd.offline-updates` restart flow; on other distros avoid killing the display manager during driver upgrades. |
+| **Clock wrong switching Windows ↔ Linux** | Windows RTC mode (`RealTimeIsUniversal`) mismatch. | Now auto-detected when Linux uses the detected Windows timezone. |
+| **Secure Boot blocks `grubx64.efi`** | Unsigned WinLux bootloader rejected by UEFI firmware. | Enter UEFI/BIOS and set **Secure Boot → Disabled**. |
+| **`mkinitcpio -P` fails on Arch / CachyOS** | Dangling live-ISO `*.preset` pointing to stripped `archiso.conf`. | Fixed automatically for all new Arch/CachyOS installs. On older installs, remove the stale preset referencing `archiso.conf` and run `sudo mkinitcpio -P`. |
+| **Converter download returns 404 or fails** | Transient GitHub release replacement or network hiccup. | WinLux automatically retries transient 404/5xx/timeouts; click **Update Converter** again or check firewall access to `github.com` and `release-assets.githubusercontent.com`. |
+| **Desktop icon missing or broken** | OneDrive moved Desktop or shortcut deleted | Open WinLux → **Installed Distros** → click **Desktop Icon** to recreate it. |
+| **Want to verify download integrity** | Best practice before running elevated binary | Run `Get-FileHash -Algorithm SHA256 .\WinLux.exe` in PowerShell and compare to `SHA256SUMS.txt`. |
 
 ---
 
@@ -206,3 +212,20 @@ sudo ./converter-builder/test-converter-qemu.sh ./out-converter
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+---
+
+## Distro Support & Assurance Progress
+
+| Rank | Distro | Family | Readiness | Assurance Level | What Is Actually Verified |
+| :---: | :--- | :--- | :--- | :--- | :--- |
+| **1** | **CachyOS** *(Recommended)* | `arch` | `██████████` 100% | **High (Bare-Metal + QEMU CI)** | Verified on real hardware (incl. **NVIDIA RTX 5050 Blackwell**, **AMD RX 9070**, and **RTX 5070 Ti** offline-update flow), `sudo`, RTC clock, `winlux-sync-boot`, and dangling `archiso.conf` preset cleanup. |
+| **2** | **Ubuntu 24.04 LTS** | `debian` | `████████░░` 80% | **Medium-High (QEMU CI)** | Layered `minimal.squashfs` + `minimal.standard.live.squashfs` kernel/module merge, `initramfs-tools`, `sudo`, RTC clock, and persistent reboot verified in QEMU CI. Needs more bare-metal GPU/Wi-Fi reports. |
+| **3** | **Fedora Workstation** | `fedora` | `████████░░` 80% | **Medium-High (QEMU CI)** | Fedora 42+ **EROFS** `LiveOS/squashfs.img`, nested `rootfs.img`, `dracut --no-hostonly`, `SELINUX=disabled`, `livesys` masked, `sudo`, and RTC clock verified in QEMU CI. Needs more bare-metal hardware reports. |
+| **4** | **Linux Mint** | `debian` | `██████░░░░` 60% | **Medium (Family-Tested)** | Classic `casper/filesystem.squashfs` + `initramfs-tools` shares Ubuntu's path; no Mint-specific ISO test in CI yet. |
+| **5** | **Debian 12 Bookworm** | `debian` | `██████░░░░` 60% | **Medium (Family-Tested)** | Standard `live/filesystem.squashfs` + `initramfs-tools`; no Debian Live ISO test in CI yet. |
+| **6** | **Nobara Linux** | `fedora` | `██████░░░░` 60% | **Medium (Family-Tested)** | Shares Fedora's `LiveOS/squashfs.img` + `dracut` + SELinux/livesys handling; custom gaming kernel/NVIDIA quirks need real-hardware testing. |
+| **7** | **Arch Linux** | `arch` | `█████░░░░░` 50% | **Medium-Low (CLI Base)** | Uses the verified `airootfs.sfs` + `mkinitcpio` pipeline, but the official Arch ISO is a minimal CLI environment (no desktop/DM out of the box). |
+| **8** | **Custom Linux Image** | `custom` | `████░░░░░░` 40% | **Best-Effort** | Works for standard SquashFS/EROFS live ISOs matching Arch/Debian/Fedora layouts; fails gracefully for ostree/bootc/immutable ISOs. |
+
+*Note: **Bazzite** is intentionally excluded — immutable `ostree`/`bootc` installer ISOs are incompatible with loop-ext4 extraction.*
