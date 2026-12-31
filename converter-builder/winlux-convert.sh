@@ -29,9 +29,40 @@ mount -t tmpfs tmpfs /tmp 2>/dev/null || true
 LOG_FILE=""
 TEST_POWEROFF="0"
 LOOP_DEV=""
+HOST_UUID=""
+CONVERT_REL=""
+for arg in $(cat /proc/cmdline); do
+  case "$arg" in
+    winlux_host_uuid=*)     HOST_UUID="${arg#winlux_host_uuid=}" ;;
+    winlux_convert=*)       CONVERT_REL="$(printf '%s' "${arg#winlux_convert=}" | sed 's/%20/ /g')" ;;
+    winlux_test_poweroff=1) TEST_POWEROFF="1" ;;
+  esac
+done
+
+C_CYAN=""
+C_YELLOW=""
+C_GREEN=""
+C_RED=""
+C_RESET=""
+if [ -t 1 ] && [ "$TEST_POWEROFF" != "1" ]; then
+  C_CYAN="$(printf '\033[1;36m')"
+  C_YELLOW="$(printf '\033[1;33m')"
+  C_GREEN="$(printf '\033[1;32m')"
+  C_RED="$(printf '\033[1;31m')"
+  C_RESET="$(printf '\033[0m')"
+fi
 
 log() {
   printf '%s\n' "$*"
+  if [ -n "$LOG_FILE" ]; then
+    printf '%s\n' "$*" >> "$LOG_FILE" 2>/dev/null || true
+  fi
+}
+
+log_color() {
+  _c="$1"
+  shift
+  printf '%s%s%s\n' "$_c" "$*" "$C_RESET"
   if [ -n "$LOG_FILE" ]; then
     printf '%s\n' "$*" >> "$LOG_FILE" 2>/dev/null || true
   fi
@@ -60,9 +91,20 @@ fail_and_halt() {
   _err_msg="$*"
   _cleanup_mounts
   log ""
-  log "============================================================"
-  log "WINLUX CONVERTER ERROR: ${_err_msg}"
-  log "============================================================"
+  log_color "$C_RED" "============================================================================"
+  log_color "$C_RED" "  WINLUX CONVERTER ERROR: ${_err_msg}"
+  log_color "$C_RED" "============================================================================"
+  log ""
+  log_color "$C_YELLOW" "+--------------------------------------------------------------------------+"
+  log_color "$C_YELLOW" "|  COMMON ERRORS & QUICK FIXES                                             |"
+  log_color "$C_YELLOW" "|  * Dirty / Hibernated NTFS : Boot Windows, run \"powercfg /h off\", run    |"
+  log_color "$C_YELLOW" "|                              \"chkdsk <drive>: /f\", then full Shutdown.   |"
+  log_color "$C_YELLOW" "|  * Drive not found         : Decrypt BitLocker or disable Intel VMD/RAID |"
+  log_color "$C_YELLOW" "|                              (switch SATA/NVMe to AHCI in BIOS/UEFI).    |"
+  log_color "$C_YELLOW" "|  * I/O read / ISO error    : Re-download the .iso & verify SHA-256; try  |"
+  log_color "$C_YELLOW" "|                              a different USB port or internal drive.     |"
+  log_color "$C_YELLOW" "|  * Out of disk space       : Increase Storage Size in WinLux Step 2.     |"
+  log_color "$C_YELLOW" "+--------------------------------------------------------------------------+"
   if [ -n "$LOG_FILE" ] && [ -f "$LOG_FILE" ]; then
     printf '\n--- Last 20 lines of %s ---\n' "$LOG_FILE"
     tail -n 20 "$LOG_FILE" 2>/dev/null || true
@@ -135,22 +177,26 @@ _run_unsquashfs() {
   fi
 }
 
-log "============================================================"
-log "  WinLux Local ISO-to-Persistent Converter"
-log "  Converting your official Linux .iso into a persistent OS"
-log "============================================================"
+log_color "$C_CYAN" "============================================================================"
+log_color "$C_CYAN" "  WinLux Local ISO-to-Persistent Converter"
+log_color "$C_CYAN" "  Converting your official Linux .iso into a persistent OS"
+log_color "$C_CYAN" "============================================================================"
+log ""
+log "+--------------------------------------------------------------------------+"
+log_color "$C_YELLOW" "|  ONE-TIME SETUP (2-5 minutes)  -  Do not power off your PC               |"
+log "|  This conversion runs ONCE. Every future boot goes straight into Linux.  |"
+log "|                                                                          |"
+log "|  What is happening right now:                                            |"
+log "|    1. Mount Windows drive & format your Linux disk image (ext4/btrfs)    |"
+log "|    2. Extract the official Linux .iso into the persistent disk image     |"
+log "|    3. Configure your user account, drivers, and WinLux loop boot hooks   |"
+log "|    4. Update UEFI boot files & reboot directly into your new Linux OS    |"
+log "|                                                                          |"
+log "|  Note: Your Windows files are untouched. Full log saves to convert.log.  |"
+log "+--------------------------------------------------------------------------+"
+log ""
 
-HOST_UUID=""
-CONVERT_REL=""
-for arg in $(cat /proc/cmdline); do
-  case "$arg" in
-    winlux_host_uuid=*)     HOST_UUID="${arg#winlux_host_uuid=}" ;;
-    winlux_convert=*)       CONVERT_REL="$(printf '%s' "${arg#winlux_convert=}" | sed 's/%20/ /g')" ;;
-    winlux_test_poweroff=1) TEST_POWEROFF="1" ;;
-  esac
-done
-
-log "[1/7] Loading storage and filesystem kernel modules..."
+log_color "$C_GREEN" "[1/7] Loading storage and filesystem kernel modules..."
 for mod in \
   virtio_pci virtio_blk virtio_scsi vmw_pvscsi hv_storvsc \
   nvme nvme_core ahci libahci sd_mod sr_mod vmd dm_mod \
@@ -167,7 +213,7 @@ sleep 2
 
 [ -n "$CONVERT_REL" ] || fail_and_halt "Missing winlux_convert= kernel parameter."
 
-log "[2/7] Locating Windows host partition (UUID=${HOST_UUID:-any})..."
+log_color "$C_GREEN" "[2/7] Locating Windows host partition (UUID=${HOST_UUID:-any})..."
 TARGET_NORM="$(printf '%s' "$HOST_UUID" | tr '[:upper:]' '[:lower:]' | tr -d '-')"
 HOST_DEV=""
 i=0
@@ -251,7 +297,7 @@ log "  Distro    : ${DISTRO_NAME} (${DISTRO_ID})"
 log "  ISO       : ${ISO_FILE}"
 log "  Target IMG: ${LOOP_FILE} (${ROOT_FS})"
 
-log "[3/7] Mounting official ISO and formatting target ${ROOT_FS} image..."
+log_color "$C_GREEN" "[3/7] Mounting official ISO and formatting target ${ROOT_FS} image..."
 mount -o loop,ro "$ISO_FILE" /mnt/iso || fail_and_halt "Failed to loop-mount ${ISO_FILE}."
 
 LOOP_DEV="$(losetup -f --show "$LOOP_FILE")"
@@ -273,7 +319,7 @@ ROOT_UUID="$(blkid -s UUID -o value "$LOOP_DEV" 2>/dev/null || dumpe2fs -h "$LOO
 [ -n "$ROOT_UUID" ] || fail_and_halt "Could not read filesystem UUID of ${LOOP_DEV}."
 log "  Formatted ${LOOP_DEV} as ${ROOT_FS} (UUID=${ROOT_UUID})"
 
-log "[4/7] Extracting official Linux root filesystem (this takes 1-2 minutes)..."
+log_color "$C_GREEN" "[4/7] Extracting official Linux root filesystem (this takes 1-2 minutes)..."
 UNPACKED="0"
 
 # Detect ostree/bootc installer-only ISOs (e.g. Bazzite / Silverblue / Kinoite) before unpacking
@@ -391,7 +437,7 @@ if [ "$UNPACKED" = "0" ]; then
   UNPACKED="1"
 fi
 
-log "[5/7] Configuring kernel, initramfs (winlux-loop), and Linux account..."
+log_color "$C_GREEN" "[5/7] Configuring kernel, initramfs (winlux-loop), and Linux account..."
 mkdir -p /mnt/target/boot /mnt/target/mnt/host /mnt/target/etc \
          /mnt/target/dev /mnt/target/proc /mnt/target/sys /mnt/target/run \
          /mnt/target/tmp /mnt/target/var/tmp
@@ -1223,7 +1269,7 @@ fi
 # Unmount target chroot & loop image cleanly before updating ESP
 _cleanup_mounts
 
-log "[6/7] Updating UEFI GRUB configuration (Stage 1 -> Stage 2 persistent boot)..."
+log_color "$C_GREEN" "[6/7] Updating UEFI GRUB configuration (Stage 1 -> Stage 2 persistent boot)..."
 SELINUX_OPT=""
 [ "$USE_SELINUX_ZERO" = "1" ] && SELINUX_OPT=" selinux=0"
 EXTRA_CMDLINE=""
@@ -1326,7 +1372,7 @@ if command -v efibootmgr >/dev/null 2>&1; then
   fi
 fi
 
-log "[7/7] Conversion complete! All files, apps, and settings will now persist."
+log_color "$C_GREEN" "[7/7] Conversion complete! All files, apps, and settings will now persist."
 log "WINLUX_TEST_RESULT=CONVERSION_OK"
 sync
 umount /mnt/host 2>/dev/null || umount -l /mnt/host 2>/dev/null || true
