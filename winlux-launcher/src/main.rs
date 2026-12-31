@@ -130,6 +130,9 @@ struct WinLuxApp {
     update_status: String,
     converter_update_rx: Option<Receiver<ConverterUpdateState>>,
     converter_update_state: ConverterUpdateState,
+    drive_check_rx: Option<Receiver<sysprobe::DriveCheckOutcome>>,
+    drive_check_running: Option<String>,
+    drive_check_result: Option<sysprobe::DriveCheckOutcome>,
     show_startup_guide: bool,
     show_linux_password: bool,
 }
@@ -235,6 +238,9 @@ impl WinLuxApp {
             update_status: String::new(),
             converter_update_rx: None,
             converter_update_state: ConverterUpdateState::Unknown,
+            drive_check_rx: None,
+            drive_check_running: None,
+            drive_check_result: None,
             show_startup_guide: true,
             show_linux_password: false,
         };
@@ -566,6 +572,73 @@ impl WinLuxApp {
         if let Some(state) = got {
             self.converter_update_state = state;
             self.converter_update_rx = None;
+        }
+    }
+
+    fn drive_scan_is_clean_for(&self, letter: &str) -> bool {
+        matches!(
+            &self.drive_check_result,
+            Some(sysprobe::DriveCheckOutcome::Clean { drive, .. })
+                if drive.eq_ignore_ascii_case(letter)
+        )
+    }
+
+    fn start_drive_scan(&mut self, drive: &str) {
+        if self.drive_check_rx.is_some() {
+            return;
+        }
+        let d = drive.trim().trim_end_matches(':').to_uppercase();
+        let (tx, rx) = mpsc::channel();
+        self.drive_check_rx = Some(rx);
+        self.drive_check_running = Some(format!("Scanning {d}:\\ for filesystem errors..."));
+        std::thread::spawn(move || {
+            let outcome = sysprobe::scan_drive_health(&d);
+            let _ = tx.send(outcome);
+        });
+    }
+
+    fn start_drive_repair(&mut self, drive: &str, is_system: bool) {
+        if self.drive_check_rx.is_some() {
+            return;
+        }
+        let d = drive.trim().trim_end_matches(':').to_uppercase();
+        let (tx, rx) = mpsc::channel();
+        self.drive_check_rx = Some(rx);
+        self.drive_check_running = Some(if is_system {
+            format!("Scheduling chkdsk {d}: /f on next reboot...")
+        } else {
+            format!("Repairing {d}:\\ (chkdsk {d}: /f /x)...")
+        });
+        std::thread::spawn(move || {
+            let outcome = sysprobe::repair_drive_health(&d, is_system);
+            let _ = tx.send(outcome);
+        });
+    }
+
+    fn poll_drive_check(&mut self) {
+        let mut got = None;
+        if let Some(rx) = &self.drive_check_rx {
+            if let Ok(outcome) = rx.try_recv() {
+                got = Some(outcome);
+            }
+        }
+        if let Some(outcome) = got {
+            self.drive_check_rx = None;
+            self.drive_check_running = None;
+            match &outcome {
+                sysprobe::DriveCheckOutcome::Clean { detail, .. } => {
+                    self.set_toast(ToastKind::Success, detail.clone());
+                }
+                sysprobe::DriveCheckOutcome::RepairScheduledOnReboot { detail, .. } => {
+                    self.set_toast(ToastKind::Warning, detail.clone());
+                }
+                sysprobe::DriveCheckOutcome::ErrorsFound { detail, .. }
+                | sysprobe::DriveCheckOutcome::Failed { detail, .. } => {
+                    self.set_toast(ToastKind::Error, detail.clone());
+                }
+            }
+            self.drive_check_result = Some(outcome);
+            self.refresh_system();
         }
     }
 
@@ -1490,7 +1563,11 @@ impl WinLuxApp {
         } else {
             None
         };
-        let drive_clean_ok = drive_health_warn.is_none();
+        let drive_clean_ok = if self.state.mode == InstallMode::LoopNtfs {
+            drive_health_warn.is_none() && self.drive_scan_is_clean_for(&self.state.target_drive)
+        } else {
+            true
+        };
         let script_trimmed = self.state.post_install_script_path.trim().to_string();
         let script_exists = script_trimmed.is_empty() || PathBuf::from(&script_trimmed).is_file();
 
@@ -2506,22 +2583,133 @@ impl WinLuxApp {
                     .volumes
                     .iter()
                     .find(|v| v.letter == self.state.target_drive)
+                    .cloned()
                 {
-                    free_space_bar(ui, v);
-                    if let Some(warn) = v.health_warning.clone() {
+                    free_space_bar(ui, &v);
+                    ui.add_space(6.0);
+                    let scan_clean = self.drive_scan_is_clean_for(&v.letter) && v.health_warning.is_none();
+                    let scan_busy = self.drive_check_rx.is_some();
+                    let cur_result = self
+                        .drive_check_result
+                        .as_ref()
+                        .filter(|r| r.drive().eq_ignore_ascii_case(&v.letter))
+                        .cloned();
+                    let needs_repair = v.health_warning.is_some()
+                        || matches!(cur_result, Some(sysprobe::DriveCheckOutcome::ErrorsFound { .. }));
+
+                    ui.horizontal_wrapped(|ui| {
+                        let scan_lbl = if let Some(ref msg) = self.drive_check_running {
+                            msg.clone()
+                        } else if scan_clean {
+                            format!("Re-check Drive {}:\\", v.letter)
+                        } else {
+                            format!("Check Drive Health ({}:\\) — Required", v.letter)
+                        };
+                        let scan_btn = egui::Button::new(
+                            RichText::new(scan_lbl).size(12.0).strong().color(if scan_clean {
+                                COL_TEXT
+                            } else {
+                                Color32::WHITE
+                            }),
+                        )
+                        .fill(if scan_clean {
+                            COL_ELEVATED
+                        } else {
+                            COL_PRIMARY_BG
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if scan_clean { COL_BORDER } else { COL_PRIMARY },
+                        ))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add_enabled(!scan_busy, scan_btn).clicked() {
+                            self.start_drive_scan(&v.letter);
+                        }
+
+                        if needs_repair {
+                            let rep_lbl = if v.is_system {
+                                format!("Schedule {}:\\ Repair on Reboot", v.letter)
+                            } else {
+                                format!("Repair Drive {}:\\ Now", v.letter)
+                            };
+                            let rep_btn = egui::Button::new(
+                                RichText::new(rep_lbl).size(12.0).strong().color(Color32::WHITE),
+                            )
+                            .fill(COL_DANGER_BG)
+                            .stroke(Stroke::new(1.0_f32, COL_DANGER))
+                            .corner_radius(CornerRadius::same(6));
+                            if ui.add_enabled(!scan_busy, rep_btn).clicked() {
+                                self.start_drive_repair(&v.letter, v.is_system);
+                            }
+                        }
+
+                        if scan_clean {
+                            pill_badge(
+                                ui,
+                                &format!("Drive {}:\\ verified clean", v.letter),
+                                COL_SUCCESS,
+                                COL_SUCCESS_BG,
+                                true,
+                            );
+                        }
+                    });
+
+                    if let Some(warn) = v.health_warning.as_ref() {
                         ui.add_space(6.0);
                         alert_banner(
                             ui,
                             COL_DANGER,
                             COL_DANGER_BG,
                             &format!(
-                                "Drive {}:\\ is flagged unhealthy ({warn}) — repair before installing.",
+                                "Drive {}:\\ is flagged unhealthy ({warn}) — repair required before installing.",
                                 v.letter
                             ),
-                            &format!(
-                                "WinLux never force-mounts dirty NTFS or deletes hiberfil.sys to protect Windows data. Open Admin PowerShell, run 'chkdsk {}: /f', then click Re-scan System.",
-                                v.letter
-                            ),
+                            "WinLux never force-mounts dirty NTFS or deletes hiberfil.sys to protect Windows data. Use the Repair button above (or run 'chkdsk <drive>: /f' as Admin), then re-check.",
+                        );
+                    } else if let Some(ref res) = cur_result {
+                        match res {
+                            sysprobe::DriveCheckOutcome::ErrorsFound { detail, .. } => {
+                                ui.add_space(6.0);
+                                alert_banner(
+                                    ui,
+                                    COL_DANGER,
+                                    COL_DANGER_BG,
+                                    &format!("Drive {}:\\ has filesystem errors — repair required.", v.letter),
+                                    detail,
+                                );
+                            }
+                            sysprobe::DriveCheckOutcome::RepairScheduledOnReboot { detail, .. } => {
+                                ui.add_space(6.0);
+                                alert_banner(
+                                    ui,
+                                    COL_WARNING,
+                                    COL_WARNING_BG,
+                                    &format!("Restart Windows to complete {}:\\ repair", v.letter),
+                                    detail,
+                                );
+                            }
+                            sysprobe::DriveCheckOutcome::Failed { detail, .. } => {
+                                ui.add_space(6.0);
+                                alert_banner(
+                                    ui,
+                                    COL_WARNING,
+                                    COL_WARNING_BG,
+                                    &format!("Drive {}:\\ health check did not complete", v.letter),
+                                    detail,
+                                );
+                            }
+                            sysprobe::DriveCheckOutcome::Clean { .. } => {}
+                        }
+                    }
+
+                    if v.is_usb_bus {
+                        ui.add_space(6.0);
+                        alert_banner(
+                            ui,
+                            COL_WARNING,
+                            COL_WARNING_BG,
+                            &format!("External USB drive detected ({}:\\)", v.letter),
+                            "Some external USB SSD enclosures reset under heavy Linux writes (UAS firmware bug), causing I/O errors during conversion or updates. For best reliability, install on an internal SSD or use a direct motherboard USB port.",
                         );
                     }
                 }
@@ -3282,33 +3470,94 @@ impl WinLuxApp {
                         ),
                     );
                 }
-                if let Some(warn) = self
+                let target_vol = self
                     .snapshot
                     .volumes
                     .iter()
                     .find(|v| v.letter == self.state.target_drive)
-                    .and_then(|v| v.health_warning.clone())
-                {
-                    ui.horizontal_wrapped(|ui| {
-                        checklist_line(
-                            ui,
-                            COL_DANGER,
-                            &format!(
-                                "Target drive {}:\\ is flagged unhealthy ({warn}). Run 'chkdsk {}: /f' as Admin first — WinLux refuses to force-mount dirty NTFS.",
-                                self.state.target_drive, self.state.target_drive
-                            ),
-                        );
-                        if ui.add(ghost_button("Re-scan System")).clicked() {
-                            self.refresh_system();
-                        }
-                    });
-                } else {
+                    .cloned();
+                let target_warn = target_vol.as_ref().and_then(|v| v.health_warning.clone());
+                let target_is_sys = target_vol.as_ref().is_some_and(|v| v.is_system);
+                let target_is_usb = target_vol.as_ref().is_some_and(|v| v.is_usb_bus);
+                let scan_clean =
+                    target_warn.is_none() && self.drive_scan_is_clean_for(&self.state.target_drive);
+                let scan_busy = self.drive_check_rx.is_some();
+                let drive_letter = self.state.target_drive.clone();
+                let cur_res = self
+                    .drive_check_result
+                    .as_ref()
+                    .filter(|r| r.drive().eq_ignore_ascii_case(&drive_letter))
+                    .cloned();
+
+                if scan_clean {
                     checklist_line(
                         ui,
                         COL_SUCCESS,
                         &format!(
-                            "Target drive {}:\\ NTFS health is clean (never force-mounted).",
-                            self.state.target_drive
+                            "Target drive {}:\\ health scan passed (0 filesystem errors).",
+                            drive_letter
+                        ),
+                    );
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        let msg = if let Some(ref run_msg) = self.drive_check_running {
+                            run_msg.clone()
+                        } else if let Some(ref warn) = target_warn {
+                            format!(
+                                "Target drive {}:\\ is flagged unhealthy ({warn}). Repair required before installing.",
+                                drive_letter
+                            )
+                        } else if let Some(sysprobe::DriveCheckOutcome::ErrorsFound {
+                            detail,
+                            ..
+                        }) = &cur_res
+                        {
+                            detail.clone()
+                        } else if let Some(
+                            sysprobe::DriveCheckOutcome::RepairScheduledOnReboot { detail, .. },
+                        ) = &cur_res
+                        {
+                            detail.clone()
+                        } else {
+                            format!(
+                                "Required: run a quick Drive Health Check on {}:\\ before installing.",
+                                drive_letter
+                            )
+                        };
+                        checklist_line(ui, COL_DANGER, &msg);
+                        if ui
+                            .add_enabled(
+                                !scan_busy,
+                                ghost_button(&format!("Check {}:\\ Now", drive_letter)),
+                            )
+                            .clicked()
+                        {
+                            self.start_drive_scan(&drive_letter);
+                        }
+                        if target_warn.is_some()
+                            || matches!(
+                                cur_res,
+                                Some(sysprobe::DriveCheckOutcome::ErrorsFound { .. })
+                            )
+                        {
+                            let rlbl = if target_is_sys {
+                                format!("Schedule {}:\\ Repair", drive_letter)
+                            } else {
+                                format!("Repair {}:\\ Now", drive_letter)
+                            };
+                            if ui.add_enabled(!scan_busy, ghost_button(&rlbl)).clicked() {
+                                self.start_drive_repair(&drive_letter, target_is_sys);
+                            }
+                        }
+                    });
+                }
+                if target_is_usb {
+                    checklist_line(
+                        ui,
+                        COL_WARNING,
+                        &format!(
+                            "Drive {}:\\ is on a USB bus — some external SSD enclosures reset under heavy Linux writes (prefer an internal SSD if I/O errors occur).",
+                            drive_letter
                         ),
                     );
                 }
@@ -3789,11 +4038,13 @@ impl eframe::App for WinLuxApp {
         self.poll_deploy();
         self.poll_update();
         self.poll_converter_update();
+        self.poll_drive_check();
         self.poll_bundle_download();
         if self.installing
             || self.updating
             || self.checking_update
             || self.converter_update_rx.is_some()
+            || self.drive_check_rx.is_some()
             || self.bundle_downloading
         {
             ctx.request_repaint();

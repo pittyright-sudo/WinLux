@@ -12,6 +12,7 @@ pub struct VolumeInfo {
     pub uuid: Option<String>,
     pub is_system: bool,
     pub is_removable: bool,
+    pub is_usb_bus: bool,
     pub health_warning: Option<String>,
 }
 
@@ -22,7 +23,11 @@ impl VolumeInfo {
         } else {
             &self.label
         };
-        let usb = if self.is_removable { " [USB]" } else { "" };
+        let usb = if self.is_removable || self.is_usb_bus {
+            " [USB]"
+        } else {
+            ""
+        };
         format!(
             "{}:\\ {}{} ({}, {:.1} / {:.1} GiB free)",
             self.letter, lbl, usb, self.fs_type, self.free_gib, self.total_gib
@@ -573,6 +578,7 @@ pub fn probe_system() -> SystemSnapshot {
                 uuid: Some("F0125001124FCAF4".to_string()),
                 is_system: true,
                 is_removable: false,
+                is_usb_bus: false,
                 health_warning: None,
             },
             VolumeInfo {
@@ -584,6 +590,7 @@ pub fn probe_system() -> SystemSnapshot {
                 uuid: Some("A1B2C3D4E5F60708".to_string()),
                 is_system: false,
                 is_removable: false,
+                is_usb_bus: false,
                 health_warning: None,
             },
             VolumeInfo {
@@ -595,6 +602,7 @@ pub fn probe_system() -> SystemSnapshot {
                 uuid: Some("11223344".to_string()),
                 is_system: false,
                 is_removable: true,
+                is_usb_bus: true,
                 health_warning: None,
             },
         ];
@@ -691,6 +699,15 @@ fn probe_windows_system() -> SystemSnapshot {
         .trim_end_matches(':')
         .to_uppercase();
 
+    let usb_letters_raw = run_ps(
+        "try { @(Get-Partition | Where-Object { $_.DriveLetter } | ForEach-Object { $d = Get-Disk -Number $_.DiskNumber -ErrorAction SilentlyContinue; if ($d -and $d.BusType -eq 'USB') { [string]$_.DriveLetter } }) -join ',' } catch { '' }",
+    );
+    let usb_letters: std::collections::HashSet<String> = usb_letters_raw
+        .split(',')
+        .map(|s| s.trim().to_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
     let vols_json = run_ps(
         "Get-Volume | Where-Object { $_.DriveLetter -and ($_.DriveType -eq 'Fixed' -or $_.DriveType -eq 'Removable') -and $_.FileSystem } | \
          Select-Object DriveLetter,FileSystemLabel,FileSystem,DriveType,Size,SizeRemaining,HealthStatus,OperationalStatus | ConvertTo-Json -Compress",
@@ -739,10 +756,12 @@ fn probe_windows_system() -> SystemSnapshot {
             } else {
                 None
             };
+            let is_usb_bus = is_removable || usb_letters.contains(&letter);
             let uuid = query_volume_uuid(&letter, &fs_type);
             volumes.push(VolumeInfo {
                 is_system: letter == sys_drive,
                 is_removable,
+                is_usb_bus,
                 health_warning,
                 label: item["FileSystemLabel"].as_str().unwrap_or("").to_string(),
                 fs_type,
@@ -831,9 +850,264 @@ fn probe_windows_system() -> SystemSnapshot {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriveCheckOutcome {
+    Clean { drive: String, detail: String },
+    ErrorsFound { drive: String, detail: String },
+    RepairScheduledOnReboot { drive: String, detail: String },
+    Failed { drive: String, detail: String },
+}
+
+impl DriveCheckOutcome {
+    pub fn drive(&self) -> &str {
+        match self {
+            Self::Clean { drive, .. }
+            | Self::ErrorsFound { drive, .. }
+            | Self::RepairScheduledOnReboot { drive, .. }
+            | Self::Failed { drive, .. } => drive,
+        }
+    }
+}
+
+pub fn classify_repair_volume_output(
+    drive: &str,
+    raw: &str,
+    is_dirty: bool,
+) -> DriveCheckOutcome {
+    let d = drive.trim().trim_end_matches(':').to_uppercase();
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let explicit_clean = lower.contains("noerrorsfound")
+        || lower.contains("found no problems")
+        || lower.contains("no further action is required");
+    let explicit_errors = lower.contains("spotfixneeded")
+        || lower.contains("offlinescanandfix")
+        || lower.contains("fullrepair")
+        || (!lower.contains("noerrorsfound") && lower.contains("errorsfound"))
+        || lower.contains("errors found")
+        || lower.contains("found problems");
+    if is_dirty || explicit_errors {
+        let detail = if is_dirty {
+            format!("Drive {d}:\\ is flagged dirty ({trimmed}). Repair required before installing.")
+        } else {
+            format!("Drive {d}:\\ reported filesystem errors ({trimmed}). Repair required before installing.")
+        };
+        DriveCheckOutcome::ErrorsFound { drive: d, detail }
+    } else if explicit_clean {
+        DriveCheckOutcome::Clean {
+            drive: d.clone(),
+            detail: format!("Drive {d}:\\ verified clean (0 filesystem errors)."),
+        }
+    } else {
+        let detail = if trimmed.is_empty() {
+            format!("Could not verify drive {d}:\\ health. Try running as Administrator.")
+        } else {
+            format!("Drive {d}:\\ scan returned unexpected status: {trimmed}")
+        };
+        DriveCheckOutcome::Failed { drive: d, detail }
+    }
+}
+
+pub fn scan_drive_health(drive_letter: &str) -> DriveCheckOutcome {
+    let d = drive_letter
+        .trim()
+        .trim_end_matches(':')
+        .chars()
+        .next()
+        .map(|c| c.to_ascii_uppercase().to_string())
+        .unwrap_or_default();
+    if d.is_empty() || !d.chars().all(|c| c.is_ascii_alphabetic()) {
+        return DriveCheckOutcome::Failed {
+            drive: d,
+            detail: "Invalid drive letter.".to_string(),
+        };
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dirty_out = std::process::Command::new("fsutil.exe")
+            .args(["dirty", "query", &format!("{d}:")])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_dirty = dirty_out.contains("is dirty");
+
+        let ps_out = run_ps(&format!(
+            "try {{ (Repair-Volume -DriveLetter '{d}' -Scan -ErrorAction Stop) | Out-String }} catch {{ 'ERR:' + $_.Exception.Message }}"
+        ));
+        if !ps_out.starts_with("ERR:") && !ps_out.is_empty() {
+            return classify_repair_volume_output(&d, &ps_out, is_dirty);
+        }
+
+        // Fallback to read-only chkdsk (covers exFAT/FAT32 or older PowerShell storage providers)
+        let chk = std::process::Command::new("chkdsk.exe")
+            .args([&format!("{d}:")])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        match chk {
+            Ok(out) => {
+                let text = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                classify_repair_volume_output(&d, &text, is_dirty)
+            }
+            Err(e) => DriveCheckOutcome::Failed {
+                drive: d,
+                detail: format!("Failed running drive check: {e}"),
+            },
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        DriveCheckOutcome::Clean {
+            drive: d.clone(),
+            detail: format!("Preview mode: drive {d}:\\ marked clean."),
+        }
+    }
+}
+
+pub fn repair_drive_health(drive_letter: &str, is_system: bool) -> DriveCheckOutcome {
+    let d = drive_letter
+        .trim()
+        .trim_end_matches(':')
+        .chars()
+        .next()
+        .map(|c| c.to_ascii_uppercase().to_string())
+        .unwrap_or_default();
+    if d.is_empty() || !d.chars().all(|c| c.is_ascii_alphabetic()) {
+        return DriveCheckOutcome::Failed {
+            drive: d,
+            detail: "Invalid drive letter.".to_string(),
+        };
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        if is_system {
+            let out = std::process::Command::new("cmd.exe")
+                .args(["/C", &format!("echo Y| chkdsk {d}: /f")])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            match out {
+                Ok(o) => {
+                    let text = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&o.stdout),
+                        String::from_utf8_lossy(&o.stderr)
+                    );
+                    let lower = text.to_ascii_lowercase();
+                    if lower.contains("next time") || lower.contains("scheduled") {
+                        DriveCheckOutcome::RepairScheduledOnReboot {
+                            drive: d.clone(),
+                            detail: format!(
+                                "Scheduled chkdsk {d}: /f on next reboot. Restart Windows now so NTFS repairs cleanly, then reopen WinLux."
+                            ),
+                        }
+                    } else {
+                        DriveCheckOutcome::Failed {
+                            drive: d,
+                            detail: format!("Could not schedule repair: {}", text.trim()),
+                        }
+                    }
+                }
+                Err(e) => DriveCheckOutcome::Failed {
+                    drive: d,
+                    detail: format!("Failed running chkdsk: {e}"),
+                },
+            }
+        } else {
+            let out = std::process::Command::new("chkdsk.exe")
+                .args([&format!("{d}:"), "/f", "/x"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            match out {
+                Ok(o) if o.status.success() => scan_drive_health(&d),
+                Ok(o) => {
+                    let text = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&o.stdout),
+                        String::from_utf8_lossy(&o.stderr)
+                    );
+                    let lower = text.to_ascii_lowercase();
+                    if lower.contains("cannot lock") || lower.contains("in use") {
+                        DriveCheckOutcome::ErrorsFound {
+                            drive: d.clone(),
+                            detail: format!(
+                                "Drive {d}:\\ is currently in use by another program. Close open folders/apps on {d}:\\ and click Repair Drive again."
+                            ),
+                        }
+                    } else {
+                        // Re-scan to see if repairs succeeded despite non-zero exit
+                        let recheck = scan_drive_health(&d);
+                        if matches!(recheck, DriveCheckOutcome::Clean { .. }) {
+                            recheck
+                        } else {
+                            DriveCheckOutcome::ErrorsFound {
+                                drive: d,
+                                detail: format!(
+                                    "Repair did not clear all errors: {}",
+                                    text.lines().last().unwrap_or("chkdsk failed").trim()
+                                ),
+                            }
+                        }
+                    }
+                }
+                Err(e) => DriveCheckOutcome::Failed {
+                    drive: d,
+                    detail: format!("Failed running chkdsk: {e}"),
+                },
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = is_system;
+        DriveCheckOutcome::Clean {
+            drive: d.clone(),
+            detail: format!("Preview mode: drive {d}:\\ repaired."),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classify_repair_volume_output_handles_clean_and_dirty_states() {
+        assert!(matches!(
+            classify_repair_volume_output("F", "NoErrorsFound\r\n", false),
+            DriveCheckOutcome::Clean { .. }
+        ));
+        assert!(matches!(
+            classify_repair_volume_output("F", "NoErrorsFound", true),
+            DriveCheckOutcome::ErrorsFound { .. }
+        ));
+        assert!(matches!(
+            classify_repair_volume_output("C", "OfflineScanAndFix", false),
+            DriveCheckOutcome::ErrorsFound { .. }
+        ));
+        assert!(matches!(
+            classify_repair_volume_output("D", "SpotFixNeeded", false),
+            DriveCheckOutcome::ErrorsFound { .. }
+        ));
+        assert!(matches!(
+            classify_repair_volume_output(
+                "E",
+                "Windows has scanned the file system and found no problems.",
+                false
+            ),
+            DriveCheckOutcome::Clean { .. }
+        ));
+    }
 
     #[test]
     fn legacy_timezone_names_are_modernized() {
