@@ -391,6 +391,8 @@ grep -qx "PERSISTED_BY_BOOT2_OK" "$WORK/mnt_verify/home/winluxtest/persisted-ok.
   || { echo "ERROR: persisted-ok.txt missing or wrong inside ${DISTRO_ID}.img"; exit 1; }
 grep -q "nodiscard" "$WORK/mnt_verify/etc/fstab" \
   || { echo "ERROR: /etc/fstab missing nodiscard option"; exit 1; }
+grep -q "nodelalloc" "$WORK/mnt_verify/etc/fstab" \
+  || { echo "ERROR: /etc/fstab missing nodelalloc option"; exit 1; }
 if [[ "$TEST_HW_CLOCK" = "local" ]]; then
   [[ "$(cat "$WORK/mnt_verify/etc/adjtime")" = $'0.0 0 0\n0\nLOCAL' ]] \
     || { echo "ERROR: /etc/adjtime does not set the hardware clock to local time!"; exit 1; }
