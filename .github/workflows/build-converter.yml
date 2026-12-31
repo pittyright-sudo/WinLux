@@ -10,9 +10,17 @@ on:
       - 'distro-builder/debian-ubuntu/winlux-*'
       - 'distro-builder/fedora-nobara/95winlux-loop/**'
       - '.github/workflows/build-converter.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'converter-builder/**'
+      - 'distro-builder/common/**'
+      - 'distro-builder/debian-ubuntu/winlux-*'
+      - 'distro-builder/fedora-nobara/95winlux-loop/**'
+      - '.github/workflows/build-converter.yml'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-converter:
@@ -72,7 +80,10 @@ jobs:
 
   publish-converter:
     needs: [build-converter, test-qemu]
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download converter artifacts
         uses: actions/download-artifact@v4
