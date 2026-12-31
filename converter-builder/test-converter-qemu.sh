@@ -158,8 +158,9 @@ APT_EOF
       pacman -Syu --noconfirm linux mkinitcpio systemd sudo util-linux kmod e2fsprogs ntfs-3g openssh tzdata
       pacman -Scc --noconfirm || true
       # Simulate real Arch/CachyOS live-ISO quirks that WinLux must cleanly strip/override:
-      mkdir -p /etc/mkinitcpio.conf.d /etc/sddm.conf.d
+      mkdir -p /etc/mkinitcpio.conf.d /etc/mkinitcpio.d /etc/sddm.conf.d
       printf "HOOKS=(base udev archiso_loop_mnt)\n" > /etc/mkinitcpio.conf.d/archiso.conf
+      printf "ALL_config='/etc/mkinitcpio.conf.d/archiso.conf'\nPRESETS=('default')\n" > /etc/mkinitcpio.d/archiso-live.preset
       printf "[Autologin]\nUser=liveuser\nSession=plasma\n" > /etc/sddm.conf.d/autologin.conf
       useradd -m liveuser || true
       mkdir -p /etc/sudoers.d /etc/polkit-1/rules.d
@@ -410,6 +411,10 @@ grep -qE '^(wheel|sudo):([^:]*:){2}(.*,)?winluxtest(,|$)' "$WORK/mnt_verify/etc/
 if [[ "$DISTRO_FAMILY" = "arch" ]]; then
   [[ ! -f "$WORK/mnt_verify/etc/mkinitcpio.conf.d/archiso.conf" ]] \
     || { echo "ERROR: archiso.conf was not stripped!"; exit 1; }
+  [[ ! -f "$WORK/mnt_verify/etc/mkinitcpio.d/archiso-live.preset" ]] \
+    || { echo "ERROR: live-ISO preset pointing to archiso.conf was not removed!"; exit 1; }
+  [[ -f "$WORK/mnt_verify/etc/mkinitcpio.d/linux.preset" ]] \
+    || { echo "ERROR: legitimate linux.preset was wrongly removed!"; exit 1; }
   ! grep -q '^liveuser:' "$WORK/mnt_verify/etc/passwd" \
     || { echo "ERROR: liveuser was not removed!"; exit 1; }
   [[ ! -e "$WORK/mnt_verify/etc/sudoers.d/g_wheel" && ! -e "$WORK/mnt_verify/etc/polkit-1/rules.d/49-nopasswd_global.rules" ]] \

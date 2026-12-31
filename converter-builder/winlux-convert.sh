@@ -495,6 +495,14 @@ for f in /mnt/target/etc/mkinitcpio.conf.d/*.conf; do
     rm -f "$f"
   fi
 done
+# Remove any live-ISO mkinitcpio presets (e.g. CachyOS's unowned linux.preset) that point to
+# the stripped archiso.conf, otherwise 'mkinitcpio -P' fails during future kernel/system updates.
+for f in /mnt/target/etc/mkinitcpio.d/*.preset; do
+  [ -f "$f" ] || continue
+  if grep -q 'archiso\.conf' "$f" 2>/dev/null; then
+    rm -f "$f"
+  fi
+done
 rm -f /mnt/target/etc/systemd/system/getty@tty1.service.d/autologin.conf 2>/dev/null || true
 for f in /mnt/target/etc/sddm.conf.d/*.conf; do
   [ -f "$f" ] || continue
@@ -790,12 +798,6 @@ fi
 # login hang (e.g. NVIDIA). Honors Step 2 UI toggles (cachyos_first_boot_setup & cachyos_install_gaming).
 if grep -q '^ID=cachyos$' /mnt/target/etc/os-release 2>/dev/null && [ -x /mnt/target/usr/bin/pacman ] && [ "$CACHY_FIRST_BOOT" = "true" ]; then
   log "  Staging CachyOS offline-update setup (essentials=${CACHY_FIRST_BOOT}, gaming=${CACHY_GAMING})..."
-  # Live-only preset whose archiso.conf was stripped above; it makes "mkinitcpio -P" fail, which some
-  # chwd driver profiles run.
-  for f in /mnt/target/etc/mkinitcpio.d/*.preset; do
-    [ -f "$f" ] || continue
-    if grep -q 'archiso\.conf' "$f" 2>/dev/null; then rm -f "$f"; fi
-  done
   mkdir -p /mnt/target/usr/local/bin /mnt/target/usr/local/sbin /mnt/target/etc/polkit-1/rules.d \
     /mnt/target/etc/xdg/autostart /mnt/target/usr/local/share/applications \
     /mnt/target/etc/systemd/system/system-update.target.wants \
