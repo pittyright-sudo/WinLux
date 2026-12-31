@@ -197,21 +197,52 @@ log "+--------------------------------------------------------------------------
 log ""
 
 log_color "$C_GREEN" "[1/7] Loading storage and filesystem kernel modules..."
-# Disable USB autosuspend and intentionally omit 'uas' in the converter: many USB-to-NVMe/SATA
-# SSD enclosures (e.g. Realtek RTL9210, JMicron JMS583, ASMedia) reset the USB bus under heavy
-# writes in UAS mode, whereas usb_storage (BOT mode) is universally stable.
-echo -1 > /sys/module/usbcore/parameters/autosuspend 2>/dev/null || true
+# Load non-USB storage, filesystems, HID, and USB host controllers first so USB devices
+# enumerate in /sys/bus/usb/devices before usb_storage loads.
 for mod in \
   virtio_pci virtio_blk virtio_scsi vmw_pvscsi hv_storvsc \
   nvme nvme_core ahci libahci sd_mod sr_mod vmd dm_mod \
-  xhci_hcd xhci_pci ehci_hcd ehci_pci ohci_hcd usb_storage \
+  xhci_hcd xhci_pci ehci_hcd ehci_pci ohci_hcd \
   sdhci sdhci_pci mmc_block \
   usbhid hid_generic hid_multitouch i8042 atkbd \
   loop iso9660 udf squashfs erofs overlay ext4 btrfs xfs ntfs3 fuse exfat vfat nls_utf8 nls_cp437 nls_iso8859_1 \
   efivarfs simpledrm; do
   modprobe "$mod" 2>/dev/null || true
 done
-echo -1 > /sys/module/usbcore/parameters/autosuspend 2>/dev/null || true
+
+# Give USB host controllers a moment to enumerate attached enclosures
+sleep 1
+if [ -w /sys/module/usbcore/parameters/autosuspend ]; then
+  echo -1 > /sys/module/usbcore/parameters/autosuspend 2>/dev/null || true
+fi
+
+# Collect VID:PID for all attached USB Mass Storage devices (bInterfaceClass=08) and pass
+# quirks=<vid>:<pid>:u to usb_storage so enclosures with buggy UAS firmware (e.g. Realtek
+# RTL9210 0bda:9210, JMicron JMS583, ASMedia) bind cleanly in BOT mode instead of being
+# skipped by usb_storage or resetting under heavy writes.
+USB_STAGE1_QUIRKS=""
+for _iface in /sys/bus/usb/devices/*:*/bInterfaceClass; do
+  [ -f "$_iface" ] || continue
+  [ "$(tr -d '[:space:]' < "$_iface" 2>/dev/null || true)" = "08" ] || continue
+  _ifdir="$(dirname "$_iface")"
+  _usbdev="${_ifdir%:*}"
+  if [ -f "${_usbdev}/idVendor" ] && [ -f "${_usbdev}/idProduct" ]; then
+    _v="$(tr -d '[:space:]' < "${_usbdev}/idVendor" 2>/dev/null || true)"
+    _p="$(tr -d '[:space:]' < "${_usbdev}/idProduct" 2>/dev/null || true)"
+    if [ -n "$_v" ] && [ -n "$_p" ]; then
+      case ",${USB_STAGE1_QUIRKS}," in
+        *",${_v}:${_p}:u,"*) ;;
+        *) USB_STAGE1_QUIRKS="${USB_STAGE1_QUIRKS:+${USB_STAGE1_QUIRKS},}${_v}:${_p}:u" ;;
+      esac
+    fi
+  fi
+done
+if [ -n "$USB_STAGE1_QUIRKS" ]; then
+  log "  Binding USB storage in stable BOT mode (quirks=${USB_STAGE1_QUIRKS})..."
+  modprobe usb_storage "quirks=${USB_STAGE1_QUIRKS}" 2>/dev/null || modprobe usb_storage 2>/dev/null || true
+else
+  modprobe usb_storage 2>/dev/null || true
+fi
 
 # Give NVMe / USB block devices a moment to settle
 sleep 2
@@ -243,6 +274,11 @@ while [ "$i" -lt 30 ]; do
 done
 
 if [ -z "$HOST_DEV" ]; then
+  # Safety fallback: if a USB enclosure requires UAS (no BOT alternate interface), load uas and rescan once.
+  if [ -n "$USB_STAGE1_QUIRKS" ]; then
+    modprobe uas 2>/dev/null || true
+    sleep 2
+  fi
   log "  UUID not matched directly; scanning all partitions for ${CONVERT_REL}..."
   for cand in $(blkid -o device 2>/dev/null); do
     if _mount_host "$cand" /mnt/host; then
