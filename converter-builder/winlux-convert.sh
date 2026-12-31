@@ -737,122 +737,373 @@ SVC_EOF
   fi
 fi
 
-# CachyOS: the live ISO lacks apps, updater, app store, GPU driver setup, and gaming tools that
-# the online installer adds. Stage a one-time, skip-on-error first-boot setup service.
+# CachyOS: the live ISO lacks apps, updater, app store, GPU driver setup, and optional gaming tools
+# that the online installer adds, and the converter has no network. Offer to add them after the
+# first login. Everything is only downloaded while the system runs, then installed during a restart
+# via systemd.offline-updates(7): replacing GPU drivers under a running system can make the next
+# login hang (e.g. NVIDIA). Honors Step 2 UI toggles (cachyos_first_boot_setup & cachyos_install_gaming).
 if grep -q '^ID=cachyos$' /mnt/target/etc/os-release 2>/dev/null && [ -x /mnt/target/usr/bin/pacman ] && [ "$CACHY_FIRST_BOOT" = "true" ]; then
-  log "  Staging CachyOS first-boot setup (essentials=${CACHY_FIRST_BOOT}, gaming=${CACHY_GAMING})..."
+  log "  Staging CachyOS offline-update setup (essentials=${CACHY_FIRST_BOOT}, gaming=${CACHY_GAMING})..."
+  # Live-only preset whose archiso.conf was stripped above; it makes "mkinitcpio -P" fail, which some
+  # chwd driver profiles run.
   for f in /mnt/target/etc/mkinitcpio.d/*.preset; do
     [ -f "$f" ] || continue
     if grep -q 'archiso\.conf' "$f" 2>/dev/null; then rm -f "$f"; fi
   done
-  mkdir -p /mnt/target/usr/local/sbin /mnt/target/etc/systemd/system/multi-user.target.wants
-  cat > /mnt/target/usr/local/sbin/winlux-cachyos-setup <<CACHY_EOF
-#!/bin/sh
-# Runs once online after a WinLux CachyOS conversion. Every step is skip-on-error so a single
-# failing mirror or package never breaks the install. Log: /var/log/winlux-cachyos-setup.log
-INSTALL_GAMING="${CACHY_GAMING}"
-TARGET_USER="${USERNAME}"
-LOG="/var/log/winlux-cachyos-setup.log"
-mkdir -p /var/log /var/lib/winlux
-exec >> "\$LOG" 2>&1
+  mkdir -p /mnt/target/usr/local/bin /mnt/target/usr/local/sbin /mnt/target/etc/polkit-1/rules.d \
+    /mnt/target/etc/xdg/autostart /mnt/target/usr/local/share/applications \
+    /mnt/target/etc/systemd/system/system-update.target.wants \
+    /mnt/target/var/lib/winlux/cachyos-setup
 
-echo "=== WinLux CachyOS first-boot setup started at \$(date -u +%Y-%m-%dT%H:%M:%SZ) (gaming=\$INSTALL_GAMING) ==="
+  printf 'INSTALL_GAMING=%s\n' "$CACHY_GAMING" > /mnt/target/var/lib/winlux/cachyos-setup/config
 
-_notify() {
-  _uid="\$(id -u "\$TARGET_USER" 2>/dev/null || true)"
-  [ -n "\$_uid" ] || return 0
-  command -v notify-send >/dev/null 2>&1 || return 0
-  runuser -u "\$TARGET_USER" -- env DISPLAY=:0 DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/\${_uid}/bus" \
-    notify-send -a "WinLux" "\$1" "\$2" >/dev/null 2>&1 || true
+  cat > /mnt/target/usr/local/sbin/winlux-cachyos-setup <<'CACHY_EOF'
+#!/bin/bash
+# Adds what the CachyOS installer would have: updates, essentials, chwd drivers, and optional gaming stack.
+#   download  fetch everything into a separate pacman DB without changing the running system
+#   restart   restart into systemd's offline update mode, which runs "install"
+#   install   install the downloaded packages offline, then restart
+# Log: /var/log/winlux-cachyos-setup.log
+set -euo pipefail
+
+STATE=/var/lib/winlux/cachyos-setup
+DB=$STATE/db                    # separate pacman database, so a download never causes a partial upgrade
+STATUS=$STATE/status            # ready, done or failed
+FLAG=/system-update             # see systemd.offline-updates(7)
+INSTALL_GAMING=false
+if [ -f "$STATE/config" ]; then
+  # shellcheck disable=SC1091
+  source "$STATE/config"
+fi
+CORE_PACKAGES="cachyos-packageinstaller chwd"
+EXTRA_PACKAGES="octopi cachy-update plasma-systemmonitor"
+if [ "${INSTALL_GAMING:-false}" = "true" ]; then
+  EXTRA_PACKAGES="$EXTRA_PACKAGES cachyos-gaming-meta cachyos-gaming-applications"
+fi
+mkdir -p "$DB"
+exec > >(tee -a /var/log/winlux-cachyos-setup.log) 2>&1
+echo "=== $1 $(date) (gaming=${INSTALL_GAMING:-false}) ==="
+
+installed() { LC_ALL=C ls /var/lib/pacman/local | sha256sum; }
+
+# Packages chwd will want for this PC. As a normal user, chwd only prints the profiles it would use.
+driver_packages() {
+  local name file
+  runuser -u nobody -- env LC_ALL=C chwd --autoconfigure 2>&1 | grep -oP "Using profile '\K[^']+" | sort -u |
+  while read -r name; do
+    file="$(grep -lF "[$name]" /var/lib/chwd/db/*/*/profiles.toml | head -n1)"
+    lua - "$name" "$file" <<'LUA'
+_TEST = true
+local chwd = dofile("/var/lib/chwd/scripts/chwd")
+local packages, hooks = chwd.get_profile(chwd.parse_profiles(arg[2]), arg[1])
+print(packages or "")
+if hooks.conditional_packages ~= "" then
+  print((io.popen(hooks.conditional_packages):read("a")))
+end
+LUA
+  done | xargs
 }
 
-_install_pkgs() {
-  [ "\$#" -gt 0 ] || return 0
-  if pacman -S --noconfirm --needed "\$@"; then
-    return 0
-  fi
-  echo "[WARN] Batch install failed for (\$*); retrying packages individually..."
-  for _p in "\$@"; do
-    pacman -S --noconfirm --needed "\$_p" || echo "[WARN] Skipped package: \$_p"
-  done
-  return 0
-}
-
-# Wait for real internet reachability before attempting mirrors/pacman
-if ! curl -fsI --max-time 8 https://mirror.cachyos.org >/dev/null 2>&1 \
-   && ! curl -fsI --max-time 8 https://archlinux.org >/dev/null 2>&1; then
-  echo "[WAIT] Network not reachable yet; retrying in 60s."
-  exit 1
-fi
-
-_notify "CachyOS Setup Started" "Installing system updates, GPU drivers, and essential apps in the background. Reboot/sleep is paused briefly until done."
-
-echo "[1/7] Ranking mirrors..."
-if command -v cachyos-rate-mirrors >/dev/null 2>&1; then
-  timeout 240 cachyos-rate-mirrors || echo "[WARN] Mirror ranking skipped."
-fi
-
-echo "[2/7] Refreshing keyrings and package databases..."
-pacman -Sy --noconfirm --needed archlinux-keyring cachyos-keyring || echo "[WARN] Keyring refresh skipped."
-
-echo "[3/7] Updating installed packages..."
-pacman -Su --noconfirm || echo "[WARN] System upgrade had errors (continuing)."
-
-echo "[4/7] Installing CachyOS essentials (app store, package installer, updater, system monitor, chwd)..."
-_install_pkgs cachyos-packageinstaller octopi cachy-update plasma-systemmonitor chwd
-
-echo "[5/7] Detecting and installing GPU/hardware drivers (chwd)..."
-if command -v chwd >/dev/null 2>&1; then
-  for try in 1 2; do
-    if chwd --autoconfigure; then
-      break
-    fi
-    if [ "\$try" = "2" ]; then
-      echo "[WARN] chwd --autoconfigure failed (continuing). You can run 'sudo chwd --autoconfigure' manually."
+# Keep only optional packages/groups present in the synced repos so one renamed package never breaks setup.
+resolve_extras() {
+  local pkg out=""
+  for pkg in $EXTRA_PACKAGES; do
+    if pacman --dbpath "$DB" -Si "$pkg" >/dev/null 2>&1 || pacman --dbpath "$DB" -Sg "$pkg" >/dev/null 2>&1; then
+      out="$out $pkg"
     else
-      sleep 15
+      echo "[WARN] Optional package not found in synced repos, skipping: $pkg"
     fi
   done
-fi
+  printf '%s\n' "$out" | xargs
+}
 
-if [ "\$INSTALL_GAMING" = "true" ]; then
-  echo "[6/7] Installing CachyOS Gaming Stack..."
-  _install_pkgs cachyos-gaming-meta cachyos-gaming-applications
-else
-  echo "[6/7] Gaming stack skipped (not selected)."
-fi
+# Report "bytes downloaded, bytes in total" for the progress window.
+track_progress() {
+  local start now
+  start="$(du -sb /var/cache/pacman/pkg | cut -f1)"
+  while sleep 1; do
+    now="$(du -sb /var/cache/pacman/pkg 2>/dev/null | cut -f1)" || true
+    echo "$((${now:-$start} - start)) $1" > "$STATE/progress.new"
+    mv -f "$STATE/progress.new" "$STATE/progress"
+  done
+}
 
-echo "[7/7] Syncing kernel & initramfs to Windows host boot folder..."
-if [ -x /usr/local/sbin/winlux-sync-boot ]; then
-  /usr/local/sbin/winlux-sync-boot || echo "[WARN] winlux-sync-boot returned non-zero."
-fi
+# A normal restart goes to Windows, so ask the firmware for this Linux again.
+boot_linux_next() {
+  local current
+  current="$(efibootmgr | awk '/^BootCurrent:/ {print $2}')" || true
+  if [ -n "$current" ]; then efibootmgr -q -n "$current" || true; fi
+}
 
-touch /var/lib/winlux/cachyos-setup-done
-echo "=== WinLux CachyOS first-boot setup finished at \$(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
-_notify "CachyOS Setup Complete" "Apps and drivers are installed. Reboot when ready to apply new GPU drivers. Log: \$LOG"
-exit 0
+case "$1" in
+  download)
+    rm -f "$STATUS" "$STATE/progress" "$STATE/extra-packages"
+    if [ -e /var/lib/pacman/db.lck ]; then echo "Another package manager is running."; exit 1; fi
+    timeout 300 cachyos-rate-mirrors || echo "Mirror ranking failed, using the current mirrors."
+    ln -sfn /var/lib/pacman/local "$DB/local"
+    # New signing keys are needed to check the other packages. Install them with the real database,
+    # because pacman replaces the "local" link when it installs anything through $DB.
+    pacman --dbpath "$DB" -Syw --noconfirm --needed archlinux-keyring cachyos-keyring
+    pacman --dbpath "$DB" -Sp --needed --print-format /var/cache/pacman/pkg/%f archlinux-keyring cachyos-keyring |
+      xargs -r pacman -U --noconfirm --needed
+    drivers="$(driver_packages || true)"
+    echo "Driver packages: ${drivers:-none}"
+    resolved_extras="$(resolve_extras)"
+    printf '%s\n' "$resolved_extras" > "$STATE/extra-packages"
+    echo "Optional packages: ${resolved_extras:-none}"
+    # shellcheck disable=SC2086
+    total="$(pacman --dbpath "$DB" -Sup --noconfirm --needed --print-format %s $CORE_PACKAGES $resolved_extras $drivers | awk '{ t += $1 } END { printf "%d", t }')"
+    track_progress "$total" &
+    tracker=$!
+    trap 'kill $tracker 2>/dev/null || true' EXIT
+    # shellcheck disable=SC2086
+    pacman --dbpath "$DB" -Suw --noconfirm --needed $CORE_PACKAGES $resolved_extras $drivers
+    installed > "$STATE/winlux-base"
+    echo ready > "$STATUS"
+    ;;
+  restart)
+    [ "$(cat "$STATUS")" = ready ]
+    ln -sfn "$STATE" "$FLAG"
+    boot_linux_next
+    systemctl --no-block reboot
+    ;;
+  install)
+    rm -f "$FLAG"               # first, so that a failure can't loop
+    boot_linux_next
+    echo failed > "$STATUS"     # until proven otherwise
+    chvt 1 || true
+    # Keep the message at the top of the screen while the package output scrolls below it.
+    printf '\033[2J\033[H\n  Finishing CachyOS setup. This takes a few minutes.\n  Do not turn off the PC. It will restart by itself.\n\n\033[6r\033[6H' > /dev/tty1
+    if [ "$(installed)" != "$(cat "$STATE/winlux-base")" ]; then
+      echo "Packages changed since the download, so it must be repeated."; exit 1
+    fi
+    # The normal repositories, but read from the databases that were already downloaded.
+    awk -v server="Server = file://$DB/sync" '
+      /^\[/ { options = ($0 == "[options]"); print; if (!options) print server; next }
+      options || /^SigLevel/' /etc/pacman.conf > "$STATE/pacman.conf"
+    # shellcheck disable=SC2086
+    pacman --config "$STATE/pacman.conf" -Syu --noconfirm --needed $CORE_PACKAGES
+    extras="$(cat "$STATE/extra-packages" 2>/dev/null || true)"
+    if [ -n "$extras" ]; then
+      # shellcheck disable=SC2086
+      if ! pacman --config "$STATE/pacman.conf" -S --noconfirm --needed $extras; then
+        echo "[WARN] Batch install of optional apps failed; retrying individually..."
+        for pkg in $extras; do
+          pacman --config "$STATE/pacman.conf" -S --noconfirm --needed "$pkg" \
+            || echo "[WARN] Skipped optional package: $pkg"
+        done
+      fi
+    fi
+    if chwd --autoconfigure --pmconfig "$STATE/pacman.conf"; then
+      echo done > "$STATUS"
+      rm -rf "$DB" /etc/polkit-1/rules.d/49-winlux-cachyos-setup.rules \
+        /usr/local/share/applications/winlux-cachyos-setup.desktop
+    fi
+    # Driver-only changes rebuild the initramfs without triggering the WinLux pacman hook.
+    if [ -x /usr/local/sbin/winlux-sync-boot ]; then /usr/local/sbin/winlux-sync-boot || true; fi
+    ;;
+esac
+echo "=== $1 finished"
 CACHY_EOF
-  chmod 755 /mnt/target/usr/local/sbin/winlux-cachyos-setup
-  cat > /mnt/target/etc/systemd/system/winlux-cachyos-setup.service <<'CACHY_SVC'
+
+  # Runs at login and from the app menu, as the user.
+  cat > /mnt/target/usr/local/bin/winlux-cachyos-setup-prompt <<'CACHY_EOF'
+#!/bin/sh
+STATE=/var/lib/winlux/cachyos-setup
+STATUS=$STATE/status
+BASE=$STATE/winlux-base
+SEEN="${XDG_STATE_HOME:-$HOME/.local/state}/winlux-cachyos-setup-seen"
+INSTALL_GAMING=false
+[ -f "$STATE/config" ] && . "$STATE/config"
+
+EXTRA_DESC="an app store, updater, and system monitor"
+[ "$INSTALL_GAMING" = "true" ] && EXTRA_DESC="gaming support, an app store, updater, and system monitor"
+
+notify() { notify-send -a "CachyOS setup" -i system-software-update "$@"; }
+# ask BUTTON TITLE TEXT: stays on screen until answered
+ask() { [ "$(notify -u critical -A "yes=$1" -A "later=Later" "$2" "$3")" = yes ]; }
+
+ask_restart() {
+  ask "Restart and finish" "CachyOS setup is ready to install" \
+    "Save your work first. The PC restarts, installs for a few minutes, then restarts again." || exit 0
+  systemctl --no-ask-password --no-block start winlux-cachyos-restart.service
+  exit 0
+}
+
+case "$(cat "$STATUS" 2>/dev/null)" in
+  done)
+    [ -e "$SEEN" ] && exit 0
+    mkdir -p "${SEEN%/*}" && touch "$SEEN"
+    notify -u critical "CachyOS setup is complete" "Updates, drivers, and essential apps are ready to use."
+    exit 0 ;;
+  ready)
+    if [ -f "$BASE" ] && [ "$(LC_ALL=C ls /var/lib/pacman/local 2>/dev/null | sha256sum)" = "$(cat "$BASE" 2>/dev/null)" ]; then
+      ask_restart
+    fi
+    ask "Set up now" "Finish setting up CachyOS" \
+      "Packages changed since the last download. Download updates, graphics drivers, and ${EXTRA_DESC} again?" || exit 0 ;;
+  failed)
+    ask "Try again" "CachyOS setup did not finish" \
+      "You can try again now or later. Details are in /var/log/winlux-cachyos-setup.log" || exit 0 ;;
+  *)
+    ask "Set up now" "Finish setting up CachyOS" \
+      "Adds updates, graphics drivers, and ${EXTRA_DESC}. Downloads about 2-3 GB, then asks before restarting." || exit 0 ;;
+esac
+
+until /usr/local/bin/winlux-cachyos-setup-download; do
+  ask "Try again" "The download did not finish" "Check your internet connection, then try again." || exit 0
+done
+ask_restart
+CACHY_EOF
+
+  cat > /mnt/target/usr/local/bin/winlux-cachyos-setup-download <<'CACHY_EOF'
+#!/usr/bin/python3
+"""Runs the download and shows its progress. Closing the window does not stop the download."""
+import subprocess, sys, time
+
+START = ["systemctl", "--no-ask-password", "start", "winlux-cachyos-download.service"]
+PROGRESS = "/var/lib/winlux/cachyos-setup/progress"
+try:
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import GLib, Gtk
+    if not Gtk.init_check()[0]:
+        raise RuntimeError("no display")
+except Exception:  # the download matters more than the window
+    subprocess.run(["notify-send", "-a", "CachyOS setup", "Downloading CachyOS setup",
+                    "You can keep using the PC. You will be asked before it restarts."])
+    sys.exit(subprocess.call(START))
+
+job = subprocess.Popen(START)
+samples = []  # (time, bytes) of the last 10 seconds, for the speed
+
+GLib.set_prgname("winlux-cachyos-setup")
+window = Gtk.Window(title="CachyOS setup", icon_name="system-software-update", resizable=False, border_width=20)
+box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+title = Gtk.Label(xalign=0)
+title.set_markup("<big><b>Downloading updates and drivers</b></big>")
+bar = Gtk.ProgressBar(show_text=True, text="")
+bar.set_size_request(440, -1)
+detail = Gtk.Label(label="Finding the fastest servers...", xalign=0)
+hint = Gtk.Label(label="You can keep using the PC, or close this window. The download continues,\n"
+                       "and you will be asked before the PC restarts.", xalign=0)
+for widget in (title, bar, detail, hint):
+    box.pack_start(widget, False, False, 0)
+window.add(box)
+window.connect("delete-event", lambda *_: window.hide() or True)
+
+
+def time_left(seconds):
+    return "less than a minute left" if seconds < 60 else f"about {round(seconds / 60)} min left"
+
+
+def update():
+    if job.poll() is not None:
+        Gtk.main_quit()
+        return False
+    try:
+        with open(PROGRESS) as f:
+            done, total = map(int, f.read().split())
+    except (OSError, ValueError):
+        bar.pulse()
+        return True
+    if done >= total:
+        bar.set_fraction(1)
+        bar.set_text("100%")
+        detail.set_text("Checking the downloaded packages...")
+        return True
+    now = time.monotonic()
+    samples.append((now, done))
+    while now - samples[0][0] > 10:
+        samples.pop(0)
+    elapsed = now - samples[0][0]
+    speed = (done - samples[0][1]) / elapsed if elapsed > 3 else 0
+    text = f"{done / 1e9:.2f} of {total / 1e9:.2f} GB"
+    if speed > 0:
+        text += f"  -  {speed / 1e6:.1f} MB/s  -  {time_left((total - done) / speed)}"
+    elif elapsed > 3:
+        text += "  -  waiting for the server"
+    bar.set_fraction(done / total)
+    bar.set_text(f"{100 * done // total}%")
+    detail.set_text(text)
+    return True
+
+
+GLib.timeout_add(500, update)
+window.show_all()
+Gtk.main()
+sys.exit(job.returncode)
+CACHY_EOF
+  chmod 755 /mnt/target/usr/local/sbin/winlux-cachyos-setup /mnt/target/usr/local/bin/winlux-cachyos-setup-*
+
+  cat > /mnt/target/etc/systemd/system/winlux-cachyos-download.service <<'CACHY_EOF'
 [Unit]
-Description=WinLux CachyOS first-boot setup (essentials, GPU drivers, optional gaming stack)
-After=network-online.target pacman-init.service
-Wants=network-online.target
-ConditionPathExists=!/var/lib/winlux/cachyos-setup-done
-StartLimitIntervalSec=1d
-StartLimitBurst=30
+Description=Download CachyOS updates and drivers (WinLux)
+After=pacman-init.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/systemd-inhibit --what=shutdown:sleep --who=WinLux --why="Finishing CachyOS setup" /usr/local/sbin/winlux-cachyos-setup
-Restart=on-failure
-RestartSec=60
+ExecStart=/usr/local/sbin/winlux-cachyos-setup download
+CACHY_EOF
+  cat > /mnt/target/etc/systemd/system/winlux-cachyos-restart.service <<'CACHY_EOF'
+[Unit]
+Description=Restart to install CachyOS updates and drivers (WinLux)
 
-[Install]
-WantedBy=multi-user.target
-CACHY_SVC
-  ln -sf ../winlux-cachyos-setup.service \
-    /mnt/target/etc/systemd/system/multi-user.target.wants/winlux-cachyos-setup.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/winlux-cachyos-setup restart
+CACHY_EOF
+  cat > /mnt/target/etc/systemd/system/winlux-cachyos-install.service <<'CACHY_EOF'
+[Unit]
+Description=Install CachyOS updates and drivers (WinLux)
+# Other tools use this mode too. Only run when the flag points to our download.
+ConditionPathExists=/system-update/winlux-base
+DefaultDependencies=no
+Requires=sysinit.target
+Wants=pacman-init.service
+After=sysinit.target system-update-pre.target pacman-init.service
+Before=shutdown.target system-update.target
+SuccessAction=reboot
+FailureAction=reboot
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/winlux-cachyos-setup install
+# Show progress on screen. The boot console is not always the monitor.
+StandardOutput=tty
+TTYPath=/dev/tty1
+TTYReset=yes
+TimeoutStartSec=1h
+CACHY_EOF
+  ln -sf ../winlux-cachyos-install.service /mnt/target/etc/systemd/system/system-update.target.wants/
+
+  # Let the person at the PC start these two services without a password, and nothing else.
+  cat > /mnt/target/etc/polkit-1/rules.d/49-winlux-cachyos-setup.rules <<'CACHY_EOF'
+polkit.addRule(function(action, subject) {
+  var unit = action.lookup("unit");
+  if (action.id == "org.freedesktop.systemd1.manage-units" && action.lookup("verb") == "start" &&
+      (unit == "winlux-cachyos-download.service" || unit == "winlux-cachyos-restart.service") &&
+      subject.local && subject.active) {
+    return polkit.Result.YES;
+  }
+});
+CACHY_EOF
+
+  CACHY_COMMENT="Add updates, graphics drivers, an app store, updater, and system monitor"
+  if [ "$CACHY_GAMING" = "true" ]; then
+    CACHY_COMMENT="Add updates, graphics drivers, gaming support, an app store, updater, and system monitor"
+  fi
+  cat > /mnt/target/usr/local/share/applications/winlux-cachyos-setup.desktop <<CACHY_EOF
+[Desktop Entry]
+Type=Application
+Name=Finish CachyOS setup
+Comment=${CACHY_COMMENT}
+Exec=/usr/local/bin/winlux-cachyos-setup-prompt
+Icon=system-software-update
+Categories=System;
+CACHY_EOF
+  sed '/^Categories=/d' /mnt/target/usr/local/share/applications/winlux-cachyos-setup.desktop \
+    > /mnt/target/etc/xdg/autostart/winlux-cachyos-setup.desktop
 fi
 
 # Scrub plaintext password from convert.json on the Windows drive immediately
