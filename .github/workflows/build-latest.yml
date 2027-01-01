@@ -131,10 +131,26 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          gh release upload $tag -R "${{ github.repository }}" --clobber `
-            "dist/WinLux.exe" `
-            "dist/winlux-grubx64.efi" `
-            "dist/WinLux-latest-win64.zip" `
-            "dist/SHA256SUMS.txt" `
+          function Upload-WithRetry([string[]]$Files) {
+            for ($attempt = 1; $attempt -le 4; $attempt++) {
+              gh release upload $tag -R "${{ github.repository }}" --clobber @Files
+              if ($LASTEXITCODE -eq 0) { return }
+              if ($attempt -lt 4) {
+                $delay = $attempt * 5
+                Write-Warning "gh release upload failed (attempt $attempt/4); retrying in ${delay}s..."
+                Start-Sleep -Seconds $delay
+              }
+            }
+            exit 1
+          }
+
+          # Upload binary assets first, then manifest/checksums last so updaters never hit a 404 window
+          Upload-WithRetry @(
+            "dist/WinLux.exe",
+            "dist/winlux-grubx64.efi",
+            "dist/WinLux-latest-win64.zip"
+          )
+          Upload-WithRetry @(
+            "dist/SHA256SUMS.txt",
             "dist/BUILD_INFO.json"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          )
