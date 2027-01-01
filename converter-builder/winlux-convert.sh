@@ -350,6 +350,7 @@ TIMEZONE="$(jq -r '.linux.timezone // "UTC"' "$CONVERT_JSON")"
 KEYMAP="$(jq -r '.linux.keymap // "us"' "$CONVERT_JSON")"
 HARDWARE_CLOCK="$(jq -r '.hardware_clock // "utc"' "$CONVERT_JSON")"
 AUTOLOGIN="$(jq -r '.linux.autologin // true' "$CONVERT_JSON")"
+SECURE_BOOT="$(jq -r '.secure_boot // false' "$CONVERT_JSON")"
 CACHY_FIRST_BOOT="$(jq -r 'if has("cachyos_first_boot_setup") then .cachyos_first_boot_setup else true end' "$CONVERT_JSON")"
 CACHY_GAMING="$(jq -r '.cachyos_install_gaming // false' "$CONVERT_JSON")"
 
@@ -905,6 +906,9 @@ if [ -f "$STATE/config" ]; then
   source "$STATE/config"
 fi
 CORE_PACKAGES="cachyos-packageinstaller chwd"
+if [ -f /etc/winlux-sb/mok.key ]; then
+  CORE_PACKAGES="$CORE_PACKAGES sbsigntools"
+fi
 EXTRA_PACKAGES="octopi cachy-update plasma-systemmonitor"
 if [ "${INSTALL_GAMING:-false}" = "true" ]; then
   EXTRA_PACKAGES="$EXTRA_PACKAGES cachyos-gaming-meta cachyos-gaming-applications"
@@ -1301,7 +1305,15 @@ files="$(find_boot_files "")" || exit 0
 kernel="$(printf '%s\n' "$files" | sed -n 1p)"
 initrd="$(printf '%s\n' "$files" | sed -n 2p)"
 # Rename only after both copies worked, so a full disk can't leave a half-written or mismatched pair
-if cp -fL "$kernel" "$HOST_BOOT/vmlinuz.new" && cp -fL "$initrd" "$HOST_BOOT/initramfs.img.new" && sync; then
+if cp -fL "$kernel" "$HOST_BOOT/vmlinuz.new" && cp -fL "$initrd" "$HOST_BOOT/initramfs.img.new"; then
+  if [ -f /etc/winlux-sb/mok.key ] && [ -f /etc/winlux-sb/mok.crt ] && command -v sbsign >/dev/null 2>&1; then
+    if sbsign --key /etc/winlux-sb/mok.key --cert /etc/winlux-sb/mok.crt --output "$HOST_BOOT/vmlinuz.signed" "$HOST_BOOT/vmlinuz.new" >/dev/null 2>&1; then
+      mv -f "$HOST_BOOT/vmlinuz.signed" "$HOST_BOOT/vmlinuz.new"
+    else
+      rm -f "$HOST_BOOT/vmlinuz.signed"
+    fi
+  fi
+  sync
   mv -f "$HOST_BOOT/vmlinuz.new" "$HOST_BOOT/vmlinuz"
   mv -f "$HOST_BOOT/initramfs.img.new" "$HOST_BOOT/initramfs.img"
 else
@@ -1333,6 +1345,51 @@ cp -fL "$FINAL_INITRD" "${INSTALL_DIR}/boot/initramfs.img" || fail_and_halt "Fai
 BOOT_KERNEL_REL="${INSTALL_REL}/boot/vmlinuz"
 BOOT_INITRD_REL="${INSTALL_REL}/boot/initramfs.img"
 log "  Staged Stage-2 boot files on host: ${BOOT_KERNEL_REL} & ${BOOT_INITRD_REL}"
+
+# UEFI Secure Boot: if enabled, sign unsigned / non-Canonical target kernels with a unique
+# per-machine RSA-2048 MOK key stored in /etc/winlux-sb/ (root-only 0600) so shimx64.efi +
+# GRUB shim_lock trust Stage-2 boot and winlux-sync-boot re-signs every future kernel update.
+OS_MOK_CER=""
+if [ "$SECURE_BOOT" = "true" ]; then
+  if command -v sbverify >/dev/null 2>&1 && sbverify --list "${INSTALL_DIR}/boot/vmlinuz" 2>/dev/null | grep -qi "Canonical"; then
+    log "  Secure Boot: target kernel is already Canonical-signed (trusted by shimx64.efi)."
+  elif command -v openssl >/dev/null 2>&1 && command -v sbsign >/dev/null 2>&1; then
+    log "  Secure Boot: generating per-PC RSA-2048 MOK key and signing target kernel..."
+    mkdir -p /mnt/target/etc/winlux-sb
+    chmod 700 /mnt/target/etc/winlux-sb
+    openssl req -newkey rsa:2048 -nodes \
+      -keyout /mnt/target/etc/winlux-sb/mok.key \
+      -new -x509 -sha256 -days 3650 \
+      -subj "/CN=WinLux Local OS MOK (${DISTRO_ID})/" \
+      -addext "basicConstraints=critical,CA:FALSE" \
+      -addext "keyUsage=digitalSignature" \
+      -addext "extendedKeyUsage=codeSigning" \
+      -out /mnt/target/etc/winlux-sb/mok.crt >> "$LOG_FILE" 2>&1 \
+      || fail_and_halt "Secure Boot: failed generating per-PC MOK key."
+    chmod 600 /mnt/target/etc/winlux-sb/mok.key
+    openssl x509 -in /mnt/target/etc/winlux-sb/mok.crt -outform DER -out /mnt/target/etc/winlux-sb/mok.cer >> "$LOG_FILE" 2>&1
+    sbsign --key /mnt/target/etc/winlux-sb/mok.key --cert /mnt/target/etc/winlux-sb/mok.crt \
+      --output "${INSTALL_DIR}/boot/vmlinuz.signed" "${INSTALL_DIR}/boot/vmlinuz" >> "$LOG_FILE" 2>&1 \
+      || fail_and_halt "Secure Boot: sbsign failed on target kernel."
+    mv -f "${INSTALL_DIR}/boot/vmlinuz.signed" "${INSTALL_DIR}/boot/vmlinuz"
+    cp -f /mnt/target/etc/winlux-sb/mok.cer /tmp/winlux-os-mok.cer
+    cp -f /mnt/target/etc/winlux-sb/mok.cer "${INSTALL_DIR}/boot/winlux-os-mok.cer"
+    OS_MOK_CER="/tmp/winlux-os-mok.cer"
+    log "  Secure Boot: signed ${BOOT_KERNEL_REL} and staged winlux-os-mok.cer."
+    # On real PCs (not headless QEMU CI), queue the per-PC MOK via mokutil so Shim
+    # automatically opens MokManager ("Enroll MOK") on the very next boot.
+    if [ "$TEST_POWEROFF" != "1" ] && command -v mokutil >/dev/null 2>&1 && [ -d /sys/firmware/efi/efivars ]; then
+      if printf 'winlux\nwinlux\n' | mokutil --import /tmp/winlux-os-mok.cer >> "$LOG_FILE" 2>&1; then
+        log_color "$C_YELLOW" "  Secure Boot: queued per-PC kernel key for next-boot MokManager enrollment."
+        log_color "$C_YELLOW" "  On reboot -> Enroll MOK -> Continue -> Yes -> password: winlux -> Reboot."
+      else
+        log "  Secure Boot: mokutil --import skipped (enroll /EFI/${EFI_DIR}/winlux-os-mok.cer from disk if prompted)."
+      fi
+    fi
+  else
+    log "  Secure Boot: WARNING — openssl/sbsign unavailable in converter; kernel left unsigned."
+  fi
+fi
 
 # Wire sync helper into Arch pacman hooks, Debian/Ubuntu kernel+initramfs hooks, and Fedora kernel-install
 if [ -d /mnt/target/etc/pacman.d ] || [ -x /mnt/target/usr/bin/pacman ]; then
@@ -1420,6 +1477,10 @@ for pass in exact fallback; do
       if [ "$pass" = "exact" ] && [ -f "/mnt/esp/EFI/${EFI_DIR}/grub.cfg" ]; then
         printf '%s\n' "$STAGE2_CFG" > "/mnt/esp/EFI/${EFI_DIR}/grub.cfg"
         log "  Updated /EFI/${EFI_DIR}/grub.cfg on ${part}"
+        if [ -n "$OS_MOK_CER" ] && [ -f "$OS_MOK_CER" ]; then
+          cp -f "$OS_MOK_CER" "/mnt/esp/EFI/${EFI_DIR}/winlux-os-mok.cer" 2>/dev/null || true
+          log "  Staged /EFI/${EFI_DIR}/winlux-os-mok.cer on ${part}"
+        fi
         if [ -f "/mnt/esp/EFI/BOOT/grub.cfg" ]; then
           printf '%s\n' "$STAGE2_CFG" > "/mnt/esp/EFI/BOOT/grub.cfg"
           log "  Updated /EFI/BOOT/grub.cfg on ${part}"

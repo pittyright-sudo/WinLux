@@ -65,12 +65,14 @@ chroot "$WORK/root" /bin/sh -euo pipefail -c '
     jq \
     efibootmgr \
     kmod \
+    openssl \
     tar gzip xz zstd \
     bash
   apk add --no-cache erofs-utils-fuse 2>/dev/null || true
-  echo "EROFS support check:"
+  apk add --no-cache sbsigntool mokutil 2>/dev/null || apk add --no-cache sbsigntool 2>/dev/null || true
+  echo "EROFS & Secure Boot tool check:"
   find /lib/modules -name "*erofs*" 2>/dev/null || true
-  command -v erofsfuse fsck.erofs || true
+  command -v erofsfuse fsck.erofs openssl sbsign sbverify mokutil || true
 '
 
 umount -l "$WORK/root/sys" "$WORK/root/proc" "$WORK/root/dev" || true

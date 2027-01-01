@@ -34,13 +34,87 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             curl cpio zstd kmod \
-            grub-efi-amd64-bin grub-common
+            grub-efi-amd64-bin grub-common \
+            shim-signed sbsigntool openssl binutils
 
       - name: Build winlux-converter (vmlinuz + initramfs + GRUB EFI)
         run: |
           chmod +x converter-builder/*.sh distro-builder/common/*.sh distro-builder/debian-ubuntu/* distro-builder/fedora-nobara/95winlux-loop/*
           sudo ./converter-builder/build-converter.sh "$PWD/out-converter"
           sudo chown -R "$USER:$USER" "$PWD/out-converter"
+
+      - name: Sign converter EFI + kernel and stage Microsoft-signed Shim (Secure Boot)
+        env:
+          WINLUX_MOK_KEY: ${{ secrets.WINLUX_MOK_KEY }}
+          WINLUX_MOK_CRT: ${{ secrets.WINLUX_MOK_CRT }}
+        run: |
+          set -euo pipefail
+          TMP_MOK="$(mktemp -d)"
+          trap 'rm -rf "$TMP_MOK"' EXIT
+
+          if [[ -n "${WINLUX_MOK_KEY:-}" && -n "${WINLUX_MOK_CRT:-}" ]]; then
+            printf '%s\n' "$WINLUX_MOK_KEY" > "$TMP_MOK/mok.key"
+            printf '%s\n' "$WINLUX_MOK_CRT" > "$TMP_MOK/mok.crt"
+            chmod 600 "$TMP_MOK/mok.key"
+            echo "Using repository WINLUX_MOK signing certificate."
+          else
+            echo "WINLUX_MOK secrets unavailable (e.g. fork PR); generating ephemeral RSA-2048 MOK for CI verification."
+            openssl req -newkey rsa:2048 -nodes \
+              -keyout "$TMP_MOK/mok.key" \
+              -new -x509 -sha256 -days 30 \
+              -subj "/CN=WinLux Ephemeral CI MOK/" \
+              -addext "basicConstraints=critical,CA:FALSE" \
+              -addext "keyUsage=digitalSignature" \
+              -addext "extendedKeyUsage=codeSigning" \
+              -out "$TMP_MOK/mok.crt"
+            chmod 600 "$TMP_MOK/mok.key"
+          fi
+
+          # Locate Microsoft-signed shimx64.efi and MokManager mmx64.efi from Ubuntu's shim-signed package
+          SHIM_SRC=""
+          for cand in /usr/lib/shim/shimx64.efi.signed /usr/lib/shim/shimx64.efi.signed.latest /usr/lib/shim/shimx64.efi.dualsigned; do
+            if [[ -f "$cand" ]]; then
+              SHIM_SRC="$cand"
+              break
+            fi
+          done
+          [[ -n "$SHIM_SRC" ]] || { echo "ERROR: Microsoft-signed shimx64.efi not found in /usr/lib/shim/" >&2; ls -la /usr/lib/shim/ || true; exit 1; }
+          [[ -f /usr/lib/shim/mmx64.efi ]] || { echo "ERROR: mmx64.efi not found in /usr/lib/shim/" >&2; exit 1; }
+
+          cp -f "$SHIM_SRC" "$PWD/out-converter/shimx64.efi"
+          cp -f /usr/lib/shim/mmx64.efi "$PWD/out-converter/mmx64.efi"
+          openssl x509 -in "$TMP_MOK/mok.crt" -outform DER -out "$PWD/out-converter/winlux-mok.cer"
+
+          # Verify SBAT section is embedded in winlux-grubx64.efi (required by Shim 15.8+)
+          objdump -h "$PWD/out-converter/winlux-grubx64.efi" | grep -q '\.sbat' \
+            || { echo "ERROR: winlux-grubx64.efi is missing .sbat section!" >&2; exit 1; }
+
+          # Sign winlux-grubx64.efi and vmlinuz-converter with WinLux MOK
+          sbsign --key "$TMP_MOK/mok.key" --cert "$TMP_MOK/mok.crt" \
+            --output "$PWD/out-converter/winlux-grubx64.efi.signed" "$PWD/out-converter/winlux-grubx64.efi"
+          mv -f "$PWD/out-converter/winlux-grubx64.efi.signed" "$PWD/out-converter/winlux-grubx64.efi"
+
+          sbsign --key "$TMP_MOK/mok.key" --cert "$TMP_MOK/mok.crt" \
+            --output "$PWD/out-converter/vmlinuz-converter.signed" "$PWD/out-converter/vmlinuz-converter"
+          mv -f "$PWD/out-converter/vmlinuz-converter.signed" "$PWD/out-converter/vmlinuz-converter"
+
+          # Verify signatures immediately
+          sbverify --cert "$TMP_MOK/mok.crt" "$PWD/out-converter/winlux-grubx64.efi"
+          sbverify --cert "$TMP_MOK/mok.crt" "$PWD/out-converter/vmlinuz-converter"
+
+          # Regenerate SHA256SUMS.txt covering all 6 files (backwards-compatible with older launchers)
+          (
+            cd "$PWD/out-converter"
+            sha256sum \
+              vmlinuz-converter \
+              initramfs-converter.img \
+              winlux-grubx64.efi \
+              shimx64.efi \
+              mmx64.efi \
+              winlux-mok.cer > SHA256SUMS.txt
+          )
+          ls -lh "$PWD/out-converter"
+          cat "$PWD/out-converter/SHA256SUMS.txt"
 
       - name: Upload converter artifacts
         uses: actions/upload-artifact@v4
@@ -78,8 +152,33 @@ jobs:
           chmod +x converter-builder/test-converter-qemu.sh
           sudo ./converter-builder/test-converter-qemu.sh "$PWD/out-converter" "${{ matrix.distro }}"
 
+  test-secure-boot:
+    needs: build-converter
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download converter artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: winlux-converter
+          path: out-converter/
+
+      - name: Install Secure Boot QEMU UEFI test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            squashfs-tools xorriso parted dosfstools ntfs-3g rsync \
+            qemu-system-x86 ovmf sbsigntool openssl binutils python3-virt-firmware
+
+      - name: End-to-End 2-Boot QEMU UEFI Secure Boot ON Test
+        run: |
+          chmod +x converter-builder/test-secure-boot-qemu.sh
+          sudo ./converter-builder/test-secure-boot-qemu.sh "$PWD/out-converter"
+
   publish-converter:
-    needs: [build-converter, test-qemu]
+    needs: [build-converter, test-qemu, test-secure-boot]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
@@ -91,7 +190,7 @@ jobs:
           name: winlux-converter
           path: out-converter/
 
-      - name: Publish converter-latest GitHub Release (only after ALL 3 distro families pass)
+      - name: Publish converter-latest GitHub Release (only after ALL 3 distro families + Secure Boot pass)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -100,12 +199,13 @@ jobs:
           cat > /tmp/converter-notes.md <<EOF
           ## WinLux Universal ISO-to-Persistent Converter (\`${GITHUB_SHA::7}\`)
 
-          100% distro-neutral Alpine Linux converter boot image (\`vmlinuz-converter\` + \`initramfs-converter.img\` + \`winlux-grubx64.efi\`) used by WinLux to convert any user-supplied official Linux \`.iso\` locally into a persistent \`ext4\`/\`btrfs\` loop installation.
+          100% distro-neutral Alpine Linux converter boot image (\`vmlinuz-converter\` + \`initramfs-converter.img\` + \`winlux-grubx64.efi\`) plus Microsoft-signed UEFI Secure Boot Shim (\`shimx64.efi\` + \`mmx64.efi\` + \`winlux-mok.cer\`) used by WinLux to convert any user-supplied official Linux \`.iso\` locally into a persistent \`ext4\`/\`btrfs\` loop installation.
 
-          - **Verified end-to-end across all 3 Linux initramfs families** in automated 2-boot QEMU OVMF UEFI CI:
+          - **Verified end-to-end across all 3 Linux initramfs families** in automated 2-boot QEMU OVMF UEFI CI (Secure Boot OFF):
             - **Arch / CachyOS** (\`airootfs.sfs\` + \`mkinitcpio\`, space in Windows folder path, liveuser/archiso cleanup)
             - **Ubuntu / Debian / Mint** (\`casper/filesystem.squashfs\` + \`initramfs-tools\`, space in Windows folder path)
             - **Fedora / Nobara** (\`LiveOS/squashfs.img\` → \`LiveOS/rootfs.img\` + \`dracut --no-hostonly\` + \`SELINUX=disabled\`)
+          - **Verified end-to-end with UEFI Secure Boot ON** (\`OVMF_CODE_4M.ms.fd\` + Microsoft-signed \`shimx64.efi\` + SBAT-compliant signed \`winlux-grubx64.efi\` + signed converter & per-PC MOK-signed Stage-2 kernel).
           - Zero \`WRITE_ZEROES\` errors on NTFS-backed loop images (\`-E nodiscard,lazy_itable_init=0,lazy_journal_init=0\` + \`nodiscard\` fstab/rootflags).
           - Built from \`${GITHUB_SHA}\` on $(date -u +%Y-%m-%dT%H:%M:%SZ).
           - Contains **zero** third-party desktop distro images.
@@ -118,7 +218,10 @@ jobs:
           gh release upload "$TAG" -R "${{ github.repository }}" --clobber \
             "$PWD/out-converter/vmlinuz-converter" \
             "$PWD/out-converter/initramfs-converter.img" \
-            "$PWD/out-converter/winlux-grubx64.efi"
+            "$PWD/out-converter/winlux-grubx64.efi" \
+            "$PWD/out-converter/shimx64.efi" \
+            "$PWD/out-converter/mmx64.efi" \
+            "$PWD/out-converter/winlux-mok.cer"
 
           # Publish SHA256SUMS.txt last so clients never see a new manifest before the binaries finish uploading
           gh release upload "$TAG" -R "${{ github.repository }}" --clobber \
