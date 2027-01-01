@@ -2,6 +2,8 @@
 
 **Universal Linux-on-Windows Installer & Launcher ("Wubi 2.0" for UEFI)**
 
+**Secure Boot (Beta) released, MOK manager**
+
 **For errors related to disk please run 'chkdsk DRIVE: /f' and fix disk issues before booting**
 
 **UPDATE: Currently Cachy OS is tested and confirmed to work without issues. Cachy OS Apps, GPU drivers are installed automatically after first boot. Use 'CachyOS Hello app' to install more tweaks and gaming drivers.**
