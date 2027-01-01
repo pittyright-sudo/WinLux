@@ -70,19 +70,20 @@ jobs:
             chmod 600 "$TMP_MOK/mok.key"
           fi
 
-          # Locate Microsoft-signed shimx64.efi and MokManager mmx64.efi from Ubuntu's shim-signed package
-          SHIM_SRC=""
-          for cand in /usr/lib/shim/shimx64.efi.signed /usr/lib/shim/shimx64.efi.signed.latest /usr/lib/shim/shimx64.efi.dualsigned; do
-            if [[ -f "$cand" ]]; then
-              SHIM_SRC="$cand"
-              break
-            fi
-          done
-          [[ -n "$SHIM_SRC" ]] || { echo "ERROR: Microsoft-signed shimx64.efi not found in /usr/lib/shim/" >&2; ls -la /usr/lib/shim/ || true; exit 1; }
-          [[ -f /usr/lib/shim/mmx64.efi ]] || { echo "ERROR: mmx64.efi not found in /usr/lib/shim/" >&2; exit 1; }
+          # Extract Microsoft dual-signed (2011 + 2023 UEFI CA) Shim 16.1 + MokManager from Fedora's
+          # official shim-x64 package. Shim 16.1 overrides UEFI LoadImage/StartImage so GRUB 2.14
+          # boots MokList-signed kernels cleanly on every UEFI PC and VM (unlike Ubuntu's Shim 15.8).
+          mkdir -p "$TMP_MOK/shim16"
+          docker run --rm -v "$TMP_MOK/shim16:/out" fedora:latest bash -euo pipefail -c '
+            dnf install -y --setopt=install_weak_deps=False shim-x64 >/dev/null
+            cp -f /boot/efi/EFI/fedora/shimx64.efi /out/shimx64.efi
+            cp -f /boot/efi/EFI/fedora/mmx64.efi   /out/mmx64.efi
+          '
+          [[ -f "$TMP_MOK/shim16/shimx64.efi" && -f "$TMP_MOK/shim16/mmx64.efi" ]] \
+            || { echo "ERROR: Failed extracting Microsoft dual-signed shimx64.efi/mmx64.efi from fedora:latest" >&2; exit 1; }
 
-          cp -f "$SHIM_SRC" "$PWD/out-converter/shimx64.efi"
-          cp -f /usr/lib/shim/mmx64.efi "$PWD/out-converter/mmx64.efi"
+          cp -f "$TMP_MOK/shim16/shimx64.efi" "$PWD/out-converter/shimx64.efi"
+          cp -f "$TMP_MOK/shim16/mmx64.efi"   "$PWD/out-converter/mmx64.efi"
           openssl x509 -in "$TMP_MOK/mok.crt" -outform DER -out "$PWD/out-converter/winlux-mok.cer"
 
           # Verify SBAT section is embedded in winlux-grubx64.efi (required by Shim 15.8+)
