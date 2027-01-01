@@ -2,9 +2,9 @@
 
 **Universal Linux-on-Windows Installer & Launcher ("Wubi 2.0" for UEFI)**
 
-**For errors related to disk please run chkdsk C: /f and fix disk issues before booting**
+**For errors related to disk please run 'chkdsk DRIVE: /f' and fix disk issues before booting**
 
-**UPDATE: Currently only Cachy OS is tested. Cachy OS Apps, GPU drivers installed automatically after first boot. Use CachyOS Hello app to install more tweaks and gaming drivers.**
+**UPDATE: Currently Cachy OS is tested and confirmed to work without issues. Cachy OS Apps, GPU drivers are installed automatically after first boot. Use 'CachyOS Hello app' to install more tweaks and gaming drivers.**
 
 WinLux lets you install and boot full, **100% persistent** Linux distributions directly from your Windows PC using **any official Linux `.iso`** downloaded straight from its upstream website — with **zero repartitioning**, **zero hosted third-party distro images**, and a dedicated **Windows Desktop icon** for each distro.
 
