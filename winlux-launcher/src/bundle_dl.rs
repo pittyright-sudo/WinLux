@@ -77,19 +77,49 @@ pub fn is_converter_cached() -> bool {
     true
 }
 
-/// Returns true only when all 3 converter assets match between local and remote SHA256SUMS.txt.
+/// Returns true when the cached converter also includes the Microsoft-signed UEFI Secure Boot
+/// assets (`shimx64.efi`, `mmx64.efi`, `winlux-mok.cer`).
+pub fn is_converter_secure_boot_ready() -> bool {
+    if !is_converter_cached() {
+        return false;
+    }
+    let dir = converter_cache_dir();
+    for (name, min_len) in [
+        ("shimx64.efi", 10_000u64),
+        ("mmx64.efi", 10_000u64),
+        ("winlux-mok.cer", 256u64),
+    ] {
+        let p = dir.join(name);
+        if std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0) < min_len {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns true only when all core converter assets (and any Secure Boot assets present in the
+/// remote manifest) match between local and remote SHA256SUMS.txt.
 pub fn compare_converter_sums(local_sums: &str, remote_sums: &str) -> bool {
-    let assets = [
+    let core_assets = [
         "vmlinuz-converter",
         "initramfs-converter.img",
         "winlux-grubx64.efi",
     ];
-    for name in assets {
+    for name in core_assets {
         let local = crate::updater::parse_sha256_for_asset(local_sums, name);
         let remote = crate::updater::parse_sha256_for_asset(remote_sums, name);
         match (local, remote) {
             (Some(l), Some(r)) if l.eq_ignore_ascii_case(&r) => {}
             _ => return false,
+        }
+    }
+    let sb_assets = ["shimx64.efi", "mmx64.efi", "winlux-mok.cer"];
+    for name in sb_assets {
+        if let Some(r) = crate::updater::parse_sha256_for_asset(remote_sums, name) {
+            match crate::updater::parse_sha256_for_asset(local_sums, name) {
+                Some(l) if l.eq_ignore_ascii_case(&r) => {}
+                _ => return false,
+            }
         }
     }
     true
@@ -987,11 +1017,16 @@ fn download_converter_windows(
     })?;
     let _ = std::fs::write(dest_dir.join("SHA256SUMS.txt"), sums_text.as_bytes());
 
-    let assets = [
+    let mut assets: Vec<&str> = vec![
         "vmlinuz-converter",
         "initramfs-converter.img",
         "winlux-grubx64.efi",
     ];
+    for sb_name in ["shimx64.efi", "mmx64.efi", "winlux-mok.cer"] {
+        if crate::updater::parse_sha256_for_asset(&sums_text, sb_name).is_some() {
+            assets.push(sb_name);
+        }
+    }
     let url_pairs: Vec<(String, String)> = assets
         .iter()
         .map(|n| ((*n).to_string(), format!("{base_dl}/{n}")))
@@ -1175,9 +1210,18 @@ mod tests {
         let b = "1111111111111111111111111111111111111111111111111111111111111111  vmlinuz-converter\n\
                  4444444444444444444444444444444444444444444444444444444444444444  initramfs-converter.img\n\
                  3333333333333333333333333333333333333333333333333333333333333333  winlux-grubx64.efi\n";
+        let c = "1111111111111111111111111111111111111111111111111111111111111111  vmlinuz-converter\n\
+                 2222222222222222222222222222222222222222222222222222222222222222  initramfs-converter.img\n\
+                 3333333333333333333333333333333333333333333333333333333333333333  winlux-grubx64.efi\n\
+                 5555555555555555555555555555555555555555555555555555555555555555  shimx64.efi\n\
+                 6666666666666666666666666666666666666666666666666666666666666666  mmx64.efi\n\
+                 7777777777777777777777777777777777777777777777777777777777777777  winlux-mok.cer\n";
         assert!(compare_converter_sums(a, a));
         assert!(!compare_converter_sums(a, b));
         assert!(!compare_converter_sums("", a));
+        // Old 3-file local manifest must trigger UpdateAvailable when remote adds Secure Boot assets
+        assert!(!compare_converter_sums(a, c));
+        assert!(compare_converter_sums(c, c));
     }
 
     #[test]

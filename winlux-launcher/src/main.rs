@@ -176,6 +176,8 @@ impl WinLuxApp {
         }
         // Default source is Persistent Install from .iso — user picks their own official .iso (zero auto-populate).
         state.source_kind = InstallSourceKind::IsoPersistent;
+        state.secure_boot =
+            snapshot.secure_boot_enabled && bundle_dl::is_converter_secure_boot_ready();
         state.install_folder.clear();
         if let Some(tz) = sysprobe::detect_timezone() {
             if snapshot.hardware_clock_local {
@@ -1117,12 +1119,23 @@ impl WinLuxApp {
                             }
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.label(
-                                    RichText::new(&info.distro_name)
-                                        .size(13.5)
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(&info.distro_name)
+                                            .size(13.5)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    );
+                                    if info.secure_boot {
+                                        pill_badge(
+                                            ui,
+                                            "Secure Boot",
+                                            COL_SUCCESS,
+                                            COL_SUCCESS_BG,
+                                            false,
+                                        );
+                                    }
+                                });
                                 ui.label(
                                     RichText::new(format!(
                                         "{}  |  {} GiB ({})",
@@ -1136,6 +1149,33 @@ impl WinLuxApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     self.render_two_step_uninstall(ui, i, info, to_remove);
+                                    if !info.secure_boot
+                                        && matches!(
+                                            info.source_kind,
+                                            InstallSourceKind::IsoPersistent
+                                                | InstallSourceKind::Bundle
+                                        )
+                                        && ui.add(ghost_button("Enable Secure Boot")).clicked()
+                                    {
+                                        match deploy::enable_secure_boot_for_existing_install(info)
+                                        {
+                                            Ok(msg) => {
+                                                self.toast = Some(ToastMsg {
+                                                    kind: ToastKind::Success,
+                                                    text: msg,
+                                                });
+                                                self.refresh_system();
+                                            }
+                                            Err(err) => {
+                                                self.toast = Some(ToastMsg {
+                                                    kind: ToastKind::Error,
+                                                    text: format!(
+                                                        "Enable Secure Boot failed: {err:#}"
+                                                    ),
+                                                });
+                                            }
+                                        }
+                                    }
                                 },
                             );
                         });
@@ -1247,6 +1287,15 @@ impl WinLuxApp {
                                         };
                                         pill_badge(ui, &lbl, COL_WARNING, COL_WARNING_BG, false);
                                     }
+                                    if info.secure_boot {
+                                        pill_badge(
+                                            ui,
+                                            "Secure Boot",
+                                            COL_SUCCESS,
+                                            COL_SUCCESS_BG,
+                                            false,
+                                        );
+                                    }
                                     if let Some(script_name) = &info.post_install_script {
                                         pill_badge(
                                             ui,
@@ -1278,6 +1327,29 @@ impl WinLuxApp {
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
                             self.render_two_step_uninstall(ui, i, info, &mut to_remove);
+                            if !info.secure_boot
+                                && matches!(
+                                    info.source_kind,
+                                    InstallSourceKind::IsoPersistent | InstallSourceKind::Bundle
+                                )
+                                && ui.add(ghost_button("Enable Secure Boot")).clicked()
+                            {
+                                match deploy::enable_secure_boot_for_existing_install(info) {
+                                    Ok(msg) => {
+                                        self.toast = Some(ToastMsg {
+                                            kind: ToastKind::Success,
+                                            text: msg,
+                                        });
+                                        self.refresh_system();
+                                    }
+                                    Err(err) => {
+                                        self.toast = Some(ToastMsg {
+                                            kind: ToastKind::Error,
+                                            text: format!("Enable Secure Boot failed: {err:#}"),
+                                        });
+                                    }
+                                }
+                            }
                         });
                     });
                     ui.add_space(10.0);
@@ -1422,7 +1494,16 @@ impl WinLuxApp {
                                             };
                                             pill_badge(ui, &lbl, COL_WARNING, COL_WARNING_BG, false);
                                         }
-                                        if let Some(script_name) = &info.post_install_script {
+                                        if info.secure_boot {
+                                        pill_badge(
+                                            ui,
+                                            "Secure Boot",
+                                            COL_SUCCESS,
+                                            COL_SUCCESS_BG,
+                                            false,
+                                        );
+                                    }
+                                    if let Some(script_name) = &info.post_install_script {
                                             pill_badge(
                                                 ui,
                                                 &format!("Script: {script_name}"),
@@ -3096,7 +3177,36 @@ impl WinLuxApp {
                             .wrap(),
                         );
                     }
-                    if self.state.source_kind == InstallSourceKind::Bundle {
+                    if self.state.source_kind == InstallSourceKind::IsoPersistent {
+                        let has_conv_sb = bundle_dl::is_converter_secure_boot_ready();
+                        if !has_conv_sb {
+                            self.state.secure_boot = false;
+                        }
+                        ui.add_space(4.0);
+                        ui.add_enabled(
+                            has_conv_sb,
+                            egui::Checkbox::new(
+                                &mut self.state.secure_boot,
+                                if has_conv_sb {
+                                    "Enable UEFI Secure Boot (Microsoft-signed Shim + MOK)"
+                                } else {
+                                    "Enable UEFI Secure Boot (click 'Update Converter' in Step 1 first)"
+                                },
+                            ),
+                        );
+                        if self.state.secure_boot {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Boots via Microsoft-signed Shim with Secure Boot ON (no BIOS change needed). Stages boot files on the FAT32 ESP (~45 MiB free required) and guides you through one-time MokManager key enrollment on first reboot.",
+                                    )
+                                    .size(10.5)
+                                    .color(COL_PRIMARY),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    } else if self.state.source_kind == InstallSourceKind::Bundle {
                         let has_sb = self.artifacts.has_secure_boot();
                         if !has_sb {
                             self.state.secure_boot = false;
@@ -3611,7 +3721,13 @@ impl WinLuxApp {
                 checklist_line(
                     ui,
                     COL_WARNING,
-                    "Secure Boot is ON. Turn it OFF in UEFI/BIOS before booting stock ISOs or unsigned GRUB.",
+                    "Secure Boot is ON. Enable 'UEFI Secure Boot (Shim + MOK)' in Step 2, or turn Secure Boot OFF in UEFI/BIOS.",
+                );
+            } else if self.state.secure_boot {
+                checklist_line(
+                    ui,
+                    COL_SUCCESS,
+                    "UEFI Secure Boot enabled (Microsoft-signed Shim + SBAT GRUB + MOK key enrollment).",
                 );
             }
             checklist_line(
@@ -3620,6 +3736,34 @@ impl WinLuxApp {
                 "Windows stays your default OS (registered with displayorder /addlast).",
             );
         });
+
+        if self.state.secure_boot {
+            ui.add_space(10.0);
+            surface_card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("First-Boot UEFI Secure Boot Enrollment (MokManager — 4 Steps)")
+                        .size(13.5)
+                        .strong()
+                        .color(COL_PRIMARY),
+                );
+                ui.add_space(4.0);
+                let efi_dir = self.state.efi_dir_name();
+                for step_line in [
+                    "1. On first reboot into WinLux, the blue MokManager screen opens automatically.",
+                    &format!(
+                        "2. Choose 'Enroll key from disk'  ->  open \\EFI\\{efi_dir}\\  ->  select 'winlux-mok.cer'  ->  Continue  ->  Yes  ->  Reboot."
+                    ),
+                    "3. WinLux Converter runs once (2-5 min) and installs your persistent Linux OS.",
+                    "4. CachyOS / Arch / Fedora only: on the second boot, MokManager prompts once more for your PC's unique kernel key -> choose 'Enroll MOK' -> Continue -> Yes -> password 'winlux' -> Reboot. (Ubuntu / Mint skips this step.)",
+                ] {
+                    ui.add(
+                        egui::Label::new(RichText::new(step_line).size(11.5).color(COL_TEXT))
+                            .wrap(),
+                    );
+                }
+            });
+        }
 
         if self.installing || !self.logs.is_empty() {
             ui.add_space(10.0);
@@ -3710,9 +3854,9 @@ impl WinLuxApp {
                                 ui,
                                 "Secure Boot",
                                 if self.snapshot.secure_boot_enabled {
-                                    "Enabled (turn OFF for stock ISOs / unsigned GRUB)"
+                                    "Enabled (supported via Shim + MOK in Step 2)"
                                 } else {
-                                    "Disabled (recommended)"
+                                    "Disabled"
                                 },
                             );
                             let fs_str = match self.snapshot.fast_startup_enabled {

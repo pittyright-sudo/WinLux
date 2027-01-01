@@ -377,10 +377,24 @@ fn deploy_iso_persistent_inner(
         let grub_efi = conv_cache_dir.join("winlux-grubx64.efi");
         let _ = tx.send(DeployEvent::Progress {
             frac: 0.84,
-            label: "Installing UEFI GRUB bootloader & registering one-shot boot entry..."
-                .to_string(),
+            label: if state.secure_boot {
+                "Installing UEFI Secure Boot Shim + signed GRUB & registering boot entry..."
+                    .to_string()
+            } else {
+                "Installing UEFI GRUB bootloader & registering one-shot boot entry...".to_string()
+            },
         });
-        let guid = install_iso_efi_and_bcd(state, &grub_efi, &grub_cfg, &efi_dir_name, tx)?;
+        let guid = if state.secure_boot {
+            install_iso_secure_boot_efi_and_bcd(
+                state,
+                &conv_cache_dir,
+                &grub_cfg,
+                &efi_dir_name,
+                tx,
+            )?
+        } else {
+            install_iso_efi_and_bcd(state, &grub_efi, &grub_cfg, &efi_dir_name, tx)?
+        };
         fs::write(install_dir.join("boot-guid.txt"), &guid)?;
         fs::write(
             &launcher_cmd,
@@ -427,7 +441,7 @@ fn deploy_iso_persistent_inner(
         launcher_cmd: launcher_cmd.to_string_lossy().to_string(),
         desktop_shortcut,
         post_install_script: staged_script_name,
-        secure_boot: false,
+        secure_boot: state.secure_boot,
         installed_at: format_timestamp(),
     };
     fs::write(
@@ -1432,6 +1446,113 @@ fn install_iso_efi_and_bcd(
 }
 
 #[cfg(windows)]
+fn esp_free_bytes(esp_letter: &str) -> Option<u64> {
+    let dl = esp_letter.trim_end_matches(':');
+    let ps = format!(
+        "(Get-PSDrive -Name '{dl}' -ErrorAction SilentlyContinue).Free"
+    );
+    run_cmd(
+        "powershell.exe",
+        &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps],
+    )
+    .ok()
+    .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+#[cfg(windows)]
+fn install_iso_secure_boot_efi_and_bcd(
+    state: &WinLuxState,
+    conv_cache_dir: &Path,
+    grub_cfg: &str,
+    efi_dir_name: &str,
+    tx: &Sender<DeployEvent>,
+) -> Result<String> {
+    let required_files = [
+        ("shimx64.efi", "shimx64.efi"),
+        ("mmx64.efi", "mmx64.efi"),
+        ("winlux-grubx64.efi", "grubx64.efi"),
+        ("winlux-mok.cer", "winlux-mok.cer"),
+        ("vmlinuz-converter", "vmlinuz-converter"),
+        ("initramfs-converter.img", "initramfs-converter.img"),
+    ];
+    let mut total_needed: u64 = 2 * 1024 * 1024; // 2 MiB headroom
+    for (src_name, _) in required_files {
+        let p = conv_cache_dir.join(src_name);
+        if !p.is_file() {
+            bail!(
+                "Secure Boot asset '{src_name}' missing from converter cache. Click 'Update Converter' in Step 1 or Settings first."
+            );
+        }
+        total_needed = total_needed.saturating_add(fs::metadata(&p)?.len());
+    }
+
+    let esp_letter = pick_free_esp_letter()?;
+    run_cmd("mountvol", &[&esp_letter, "/s"]).with_context(|| {
+        format!(
+            "mount EFI System Partition at {esp_letter} (ensure WinLux is running as Administrator)"
+        )
+    })?;
+    let _ = tx.send(DeployEvent::Log(format!(
+        "Mounted EFI System Partition at {esp_letter} (Secure Boot mode)"
+    )));
+    let efi_dst = PathBuf::from(format!("{esp_letter}\\EFI\\{efi_dir_name}"));
+    let result = (|| -> Result<String> {
+        if let Some(free) = esp_free_bytes(&esp_letter) {
+            if free < total_needed {
+                bail!(
+                    "EFI System Partition has {:.1} MiB free, but Secure Boot staging requires {:.1} MiB. Free space on the ESP or disable Secure Boot to use NTFS boot staging.",
+                    free as f64 / (1024.0 * 1024.0),
+                    total_needed as f64 / (1024.0 * 1024.0)
+                );
+            }
+        }
+        fs::create_dir_all(&efi_dst).with_context(|| {
+            format!(
+                "create {} (check antivirus / Controlled Folder Access)",
+                efi_dst.display()
+            )
+        })?;
+        for (src_name, dst_name) in required_files {
+            let src = conv_cache_dir.join(src_name);
+            let dst = efi_dst.join(dst_name);
+            clear_readonly(&src);
+            clear_readonly(&dst);
+            fs::copy(&src, &dst).with_context(|| {
+                format!("copy {} -> {}", src.display(), dst.display())
+            })?;
+            clear_readonly(&dst);
+        }
+        let cfg_dst = efi_dst.join("grub.cfg");
+        clear_readonly(&cfg_dst);
+        fs::write(&cfg_dst, grub_cfg).with_context(|| {
+            format!("write {}", cfg_dst.display())
+        })?;
+
+        let efi_path_rel = format!("\\EFI\\{efi_dir_name}\\shimx64.efi");
+        let desc = format!("WinLux - {}", state.distro_name);
+        let out = run_cmd("bcdedit", &["/copy", "{bootmgr}", "/d", &desc])
+            .context("create UEFI boot entry via bcdedit")?;
+        let guid = out
+            .split(|c| c == '{' || c == '}')
+            .nth(1)
+            .map(|g| format!("{{{g}}}"))
+            .context("parse GUID from bcdedit")?;
+        run_cmd("bcdedit", &["/set", &guid, "path", &efi_path_rel])
+            .with_context(|| format!("set UEFI boot entry path {efi_path_rel}"))?;
+        let _ = run_cmd(
+            "bcdedit",
+            &["/set", "{fwbootmgr}", "displayorder", &guid, "/addlast"],
+        );
+        let _ = tx.send(DeployEvent::Log(format!(
+            "Registered UEFI Secure Boot entry {guid} -> {efi_path_rel} (with winlux-mok.cer + FAT32 converter)"
+        )));
+        Ok(guid)
+    })();
+    let _ = run_cmd("mountvol", &[&esp_letter, "/d"]);
+    result
+}
+
+#[cfg(windows)]
 fn install_efi_and_bcd(
     state: &WinLuxState,
     grub_efi: &Path,
@@ -1609,5 +1730,276 @@ pub fn uninstall_distro(info: &InstalledDistro) -> Result<String> {
     }
 }
 
+/// Rewrites an existing Stage-2 NTFS `grub.cfg` to boot the signed kernel & initramfs from the
+/// FAT32 ESP (`/EFI/<efi_dir>/vmlinuz` + `initramfs.img`) so GRUB 2.14 Secure Boot Lockdown works,
+/// while preserving all existing kernel command-line parameters (`root=UUID=...`, `winlux_loop=...`,
+/// USB quirks, etc.).
+pub fn rewrite_grub_cfg_for_secure_boot_esp(
+    existing_cfg: &str,
+    distro_name: &str,
+    efi_dir_name: &str,
+) -> Option<String> {
+    let linux_line = existing_cfg
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("linux ") && l.contains("winlux_loop="))?;
+
+    // Extract everything after the kernel path token (handling quoted "($host)/.../vmlinuz" paths)
+    let after_linux = linux_line.strip_prefix("linux ")?.trim_start();
+    let args = if let Some(rest) = after_linux.strip_prefix('"') {
+        let end_quote = rest.find('"')?;
+        rest[end_quote + 1..].trim()
+    } else {
+        let ws = after_linux.find(char::is_whitespace)?;
+        after_linux[ws..].trim()
+    };
+    if args.is_empty() {
+        return None;
+    }
+
+    let clean_efi = efi_dir_name
+        .trim_start_matches(['\\', '/'])
+        .trim_start_matches("EFI\\")
+        .trim_start_matches("EFI/");
+    Some(format!(
+        "insmod part_gpt\n\
+         insmod part_msdos\n\
+         insmod fat\n\
+         insmod all_video\n\
+         set gfxpayload=keep\n\
+         set timeout=3\n\
+         set default=0\n\n\
+         menuentry \"WinLux - {distro_name} (Persistent - Secure Boot)\" {{\n\
+           search --no-floppy --file --set=esp \"/EFI/{clean_efi}/vmlinuz\"\n\
+           linux \"($esp)/EFI/{clean_efi}/vmlinuz\" {args}\n\
+           initrd \"($esp)/EFI/{clean_efi}/initramfs.img\"\n\
+         }}\n\n\
+         menuentry \"Return to Windows Boot Manager\" {{\n\
+           search --no-floppy --file --set=win_esp /EFI/Microsoft/Boot/bootmgfw.efi\n\
+           chainloader ($win_esp)/EFI/Microsoft/Boot/bootmgfw.efi\n\
+         }}\n"
+    ))
+}
+
+fn build_existing_install_sb_helper_script(efi_dir_name: &str, install_rel: &str) -> String {
+    let clean_efi = efi_dir_name
+        .trim_start_matches(['\\', '/'])
+        .trim_start_matches("EFI\\")
+        .trim_start_matches("EFI/");
+    format!(
+        "#!/usr/bin/env bash\n\
+         set -euo pipefail\n\
+         # WinLux Secure Boot Migration Helper (run once inside Linux before enabling Secure Boot in BIOS)\n\
+         if [[ $EUID -ne 0 ]]; then\n\
+           echo 'Please run with sudo: sudo bash '\"$0\" >&2\n\
+           exit 1\n\
+         fi\n\
+         HOST_BOOT=\"/mnt/host{install_rel}/boot\"\n\
+         if ! command -v sbsign >/dev/null 2>&1 || ! command -v mokutil >/dev/null 2>&1; then\n\
+           if command -v pacman >/dev/null 2>&1; then\n\
+             pacman -Sy --noconfirm --needed sbsigntools mokutil openssl\n\
+           elif command -v dnf >/dev/null 2>&1; then\n\
+             dnf install -y sbsigntools mokutil openssl\n\
+           elif command -v apt-get >/dev/null 2>&1; then\n\
+             apt-get update && apt-get install -y sbsigntool mokutil openssl\n\
+           fi\n\
+         fi\n\
+         if command -v sbverify >/dev/null 2>&1 && [[ -f \"$HOST_BOOT/vmlinuz\" ]] && sbverify --list \"$HOST_BOOT/vmlinuz\" 2>/dev/null | grep -qi Canonical; then\n\
+           echo 'Kernel is already Canonical-signed (trusted by shimx64.efi). No local MOK needed!'\n\
+           exit 0\n\
+         fi\n\
+         mkdir -p /etc/winlux-sb && chmod 700 /etc/winlux-sb\n\
+         if [[ ! -f /etc/winlux-sb/mok.key ]]; then\n\
+           openssl req -newkey rsa:2048 -nodes \\\n\
+             -keyout /etc/winlux-sb/mok.key -new -x509 -sha256 -days 3650 \\\n\
+             -subj '/CN=WinLux Local OS MOK/' \\\n\
+             -addext 'basicConstraints=critical,CA:FALSE' \\\n\
+             -addext 'keyUsage=digitalSignature' \\\n\
+             -addext 'extendedKeyUsage=codeSigning' \\\n\
+             -out /etc/winlux-sb/mok.crt\n\
+           chmod 600 /etc/winlux-sb/mok.key\n\
+           openssl x509 -in /etc/winlux-sb/mok.crt -outform DER -out /etc/winlux-sb/mok.cer\n\
+         fi\n\
+         if [[ -x /usr/local/sbin/winlux-sync-boot ]]; then\n\
+           /usr/local/sbin/winlux-sync-boot\n\
+         fi\n\
+         if [[ -f \"$HOST_BOOT/vmlinuz\" ]]; then\n\
+           sbsign --key /etc/winlux-sb/mok.key --cert /etc/winlux-sb/mok.crt \\\n\
+             --output \"$HOST_BOOT/vmlinuz.signed\" \"$HOST_BOOT/vmlinuz\"\n\
+           mv -f \"$HOST_BOOT/vmlinuz.signed\" \"$HOST_BOOT/vmlinuz\"\n\
+         fi\n\
+         TMP_ESP=\"/run/winlux-sb-esp\"\n\
+         mkdir -p \"$TMP_ESP\"\n\
+         for part in $(blkid -t TYPE=vfat -o device 2>/dev/null); do\n\
+           if mount -t vfat -o rw \"$part\" \"$TMP_ESP\" 2>/dev/null; then\n\
+             if [[ -f \"$TMP_ESP/EFI/{clean_efi}/grub.cfg\" ]]; then\n\
+               cp -f \"$HOST_BOOT/vmlinuz\" \"$TMP_ESP/EFI/{clean_efi}/vmlinuz\"\n\
+               cp -f \"$HOST_BOOT/initramfs.img\" \"$TMP_ESP/EFI/{clean_efi}/initramfs.img\"\n\
+               cp -f /etc/winlux-sb/mok.cer \"$TMP_ESP/EFI/{clean_efi}/winlux-os-mok.cer\"\n\
+               sync\n\
+               umount \"$TMP_ESP\" || true\n\
+               break\n\
+             fi\n\
+             umount \"$TMP_ESP\" || true\n\
+           fi\n\
+         done\n\
+         printf 'winlux\\nwinlux\\n' | mokutil --import /etc/winlux-sb/mok.cer || true\n\
+         echo ''\n\
+         echo 'Done! You can now enable UEFI Secure Boot in BIOS.'\n\
+         echo 'On first Secure Boot boot, MokManager will prompt to enroll winlux-mok.cer (from disk) and winlux-os-mok.cer (password: winlux).'\n"
+    )
+}
+
+/// Upgrades an existing WinLux installation to UEFI Secure Boot (Microsoft-signed Shim + SBAT GRUB
+/// + FAT32 ESP kernel staging + BCD switch to `shimx64.efi`) without reinstalling Linux.
+pub fn enable_secure_boot_for_existing_install(info: &InstalledDistro) -> Result<String> {
+    if !crate::bundle_dl::is_converter_secure_boot_ready() {
+        anyhow::bail!(
+            "Secure Boot assets are not cached yet. Click 'Update Converter' in Step 1 or Settings first."
+        );
+    }
+    #[cfg(windows)]
+    {
+        let conv_dir = crate::bundle_dl::converter_cache_dir();
+        let efi_dir_clean = info
+            .efi_dir
+            .trim_start_matches(['\\', '/'])
+            .trim_start_matches("EFI\\")
+            .trim_start_matches("EFI/");
+        if efi_dir_clean.is_empty() {
+            bail!("Installation metadata is missing an EFI directory.");
+        }
+        let guid = info
+            .boot_guid
+            .as_deref()
+            .context("No UEFI boot GUID recorded for this installation.")?;
+
+        let install_dir = PathBuf::from(&info.install_dir);
+        let host_vmlinuz = install_dir.join("boot").join("vmlinuz");
+        let host_initrd = install_dir.join("boot").join("initramfs.img");
+        let mut total_needed: u64 = 5 * 1024 * 1024;
+        if host_vmlinuz.is_file() && host_initrd.is_file() {
+            total_needed = total_needed
+                .saturating_add(fs::metadata(&host_vmlinuz)?.len())
+                .saturating_add(fs::metadata(&host_initrd)?.len());
+        }
+
+        let esp_letter = pick_free_esp_letter()?;
+        run_cmd("mountvol", &[&esp_letter, "/s"]).with_context(|| {
+            format!("mount EFI System Partition at {esp_letter} (run WinLux as Administrator)")
+        })?;
+        let efi_dst = PathBuf::from(format!("{esp_letter}\\EFI\\{efi_dir_clean}"));
+        let res = (|| -> Result<bool> {
+            if let Some(free) = esp_free_bytes(&esp_letter) {
+                if free < total_needed {
+                    bail!(
+                        "EFI System Partition has {:.1} MiB free, but Secure Boot requires {:.1} MiB.",
+                        free as f64 / (1024.0 * 1024.0),
+                        total_needed as f64 / (1024.0 * 1024.0)
+                    );
+                }
+            }
+            fs::create_dir_all(&efi_dst)?;
+            for (src_name, dst_name) in [
+                ("shimx64.efi", "shimx64.efi"),
+                ("mmx64.efi", "mmx64.efi"),
+                ("winlux-grubx64.efi", "grubx64.efi"),
+                ("winlux-mok.cer", "winlux-mok.cer"),
+            ] {
+                let src = conv_dir.join(src_name);
+                let dst = efi_dst.join(dst_name);
+                clear_readonly(&dst);
+                fs::copy(&src, &dst)?;
+                clear_readonly(&dst);
+            }
+
+            let mut staged_stage2 = false;
+            if host_vmlinuz.is_file() && host_initrd.is_file() {
+                fs::copy(&host_vmlinuz, efi_dst.join("vmlinuz"))?;
+                fs::copy(&host_initrd, efi_dst.join("initramfs.img"))?;
+                let existing_cfg = fs::read_to_string(efi_dst.join("grub.cfg"))
+                    .or_else(|_| fs::read_to_string(install_dir.join("grub.cfg")))
+                    .unwrap_or_default();
+                if let Some(new_cfg) = rewrite_grub_cfg_for_secure_boot_esp(
+                    &existing_cfg,
+                    &info.distro_name,
+                    efi_dir_clean,
+                ) {
+                    fs::write(efi_dst.join("grub.cfg"), &new_cfg)?;
+                    let _ = fs::write(install_dir.join("grub.cfg"), &new_cfg);
+                    staged_stage2 = true;
+                }
+            }
+
+            let efi_path_rel = format!("\\EFI\\{efi_dir_clean}\\shimx64.efi");
+            run_cmd("bcdedit", &["/set", guid, "path", &efi_path_rel])
+                .with_context(|| format!("update UEFI entry {guid} -> {efi_path_rel}"))?;
+            Ok(staged_stage2)
+        })();
+        let _ = run_cmd("mountvol", &[&esp_letter, "/d"]);
+        let staged_stage2 = res?;
+
+        // Write one-command kernel signing helper script for non-Canonical distros (CachyOS/Arch/Fedora)
+        let install_rel = crate::model::win_path_to_linux_rel(&info.install_dir)
+            .unwrap_or_else(|| format!("/WinLux/{}", info.distro_id));
+        let helper_path = install_dir.join("enable-secure-boot-kernel.sh");
+        let helper_script = build_existing_install_sb_helper_script(efi_dir_clean, &install_rel);
+        let _ = fs::write(&helper_path, helper_script.as_bytes());
+
+        // Persist secure_boot = true in winlux-meta.json
+        let mut updated = info.clone();
+        updated.secure_boot = true;
+        let _ = fs::write(
+            install_dir.join("winlux-meta.json"),
+            serde_json::to_string_pretty(&updated)?,
+        );
+
+        let is_canonical = matches!(info.distro_id.as_str(), "ubuntu" | "linuxmint");
+        if is_canonical && staged_stage2 {
+            Ok(format!(
+                "Secure Boot enabled for {}! Shim + signed GRUB + FAT32 boot files staged. You can turn Secure Boot ON in BIOS and enroll \\EFI\\{efi_dir_clean}\\winlux-mok.cer once in MokManager.",
+                info.distro_name
+            ))
+        } else {
+            Ok(format!(
+                "Secure Boot Shim + signed GRUB staged for {}! Before turning Secure Boot ON in BIOS, boot {} once and run: sudo bash /mnt/host{install_rel}/enable-secure-boot-kernel.sh",
+                info.distro_name, info.distro_name
+            ))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(format!(
+            "Preview mode: would upgrade {} to UEFI Secure Boot (Shim + signed GRUB).",
+            info.distro_name
+        ))
+    }
+}
+
 #[allow(dead_code)]
 fn _keep_io_import(_: io::Error) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrite_grub_cfg_for_secure_boot_esp_preserves_kernel_args() {
+        let old = r#"
+insmod part_gpt
+insmod ntfs
+menuentry "WinLux - CachyOS (Persistent)" {
+  search --no-floppy --fs-uuid --set=host 9A8A7F688A7F3FB5
+  linux "($host)/WinLux/Cachy OS/boot/vmlinuz" root=UUID=1234-5678 rootflags=noatime,nodiscard,nodelalloc winlux_host_uuid=9A8A7F688A7F3FB5 winlux_loop=/WinLux/Cachy%20OS/cachyos.img winlux_root_fs=ext4 usb-storage.quirks=0bda:9210:u rw quiet
+  initrd "($host)/WinLux/Cachy OS/boot/initramfs.img"
+}
+"#;
+        let out = rewrite_grub_cfg_for_secure_boot_esp(old, "CachyOS", "\\EFI\\WinLux-cachyos")
+            .expect("should rewrite grub.cfg");
+        assert!(out.contains("search --no-floppy --file --set=esp \"/EFI/WinLux-cachyos/vmlinuz\""));
+        assert!(out.contains("linux \"($esp)/EFI/WinLux-cachyos/vmlinuz\" root=UUID=1234-5678"));
+        assert!(out.contains("usb-storage.quirks=0bda:9210:u rw quiet"));
+        assert!(out.contains("initrd \"($esp)/EFI/WinLux-cachyos/initramfs.img\""));
+        assert!(!out.contains("insmod ntfs"));
+    }
+}

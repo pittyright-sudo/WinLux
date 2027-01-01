@@ -677,6 +677,7 @@ impl WinLuxState {
             efi_dir: self.efi_dir_name(),
             delete_iso_after: self.iso_copy_to_install_dir && self.delete_iso_after_convert,
             hardware_clock: self.hardware_clock_mode().to_string(),
+            secure_boot: self.secure_boot,
             cachyos_first_boot_setup: self.cachyos_first_boot_setup && self.distro_id == "cachyos",
             cachyos_install_gaming: self.cachyos_first_boot_setup
                 && self.cachyos_install_gaming
@@ -707,6 +708,8 @@ pub struct ConvertConfig {
     pub delete_iso_after: bool,
     pub hardware_clock: String,
     #[serde(default)]
+    pub secure_boot: bool,
+    #[serde(default)]
     pub cachyos_first_boot_setup: bool,
     #[serde(default)]
     pub cachyos_install_gaming: bool,
@@ -724,6 +727,33 @@ pub fn generate_converter_grub_cfg(state: &WinLuxState) -> String {
     let install_rel = state.install_dir_linux_rel_path();
     let conv_json_rel = format!("{install_rel}/convert.json");
     let conv_json_arg = encode_cmdline_path(&conv_json_rel);
+    if state.secure_boot {
+        // Under UEFI Secure Boot, GRUB 2.14 Lockdown forbids reading NTFS directly, so Stage-1
+        // boots the signed converter kernel + initramfs from the FAT32 ESP (/EFI/<efi_dir>/).
+        let efi_dir = state.efi_dir_name();
+        return format!(
+            "insmod part_gpt\n\
+             insmod part_msdos\n\
+             insmod fat\n\
+             insmod all_video\n\
+             set gfxpayload=keep\n\
+             set timeout=3\n\
+             set default=0\n\n\
+             menuentry \"WinLux - Convert & Install {name} (One-Time Setup - Secure Boot)\" {{\n\
+               search --no-floppy --file --set=esp /EFI/{efi_dir}/vmlinuz-converter\n\
+               linux \"($esp)/EFI/{efi_dir}/vmlinuz-converter\" winlux_host_uuid={host_uuid} winlux_convert={conv_json_arg} rw\n\
+               initrd \"($esp)/EFI/{efi_dir}/initramfs-converter.img\"\n\
+             }}\n\n\
+             menuentry \"Return to Windows Boot Manager\" {{\n\
+               search --no-floppy --file --set=win_esp /EFI/Microsoft/Boot/bootmgfw.efi\n\
+               chainloader ($win_esp)/EFI/Microsoft/Boot/bootmgfw.efi\n\
+             }}\n",
+            name = state.distro_name,
+            efi_dir = efi_dir,
+            host_uuid = host_uuid,
+            conv_json_arg = conv_json_arg,
+        );
+    }
     let conv_dir_rel = format!("{install_rel}/converter");
     format!(
         "insmod part_gpt\n\
@@ -1434,5 +1464,25 @@ mod tests {
         assert_eq!(info.mode, InstallMode::LoopNtfs);
         assert_eq!(info.source_kind, InstallSourceKind::Bundle);
         assert_eq!(info.size_gib, 0);
+    }
+
+    #[test]
+    fn converter_grub_cfg_switches_between_ntfs_and_fat32_esp_for_secure_boot() {
+        let mut s = WinLuxState::for_distro("cachyos", "CachyOS", "cachyos-winlux", 32);
+        s.host_uuid = Some("9A8A7F688A7F3FB5".to_string());
+        s.install_folder = "C:\\WinLux\\Cachy OS".to_string();
+
+        s.secure_boot = false;
+        let off_cfg = generate_converter_grub_cfg(&s);
+        assert!(off_cfg.contains("insmod ntfs"));
+        assert!(off_cfg.contains("($host)/WinLux/Cachy OS/converter/vmlinuz-converter"));
+        assert!(!s.to_convert_config().secure_boot);
+
+        s.secure_boot = true;
+        let on_cfg = generate_converter_grub_cfg(&s);
+        assert!(!on_cfg.contains("insmod ntfs"));
+        assert!(on_cfg.contains("search --no-floppy --file --set=esp /EFI/WinLux-cachyos/vmlinuz-converter"));
+        assert!(on_cfg.contains("($esp)/EFI/WinLux-cachyos/vmlinuz-converter"));
+        assert!(s.to_convert_config().secure_boot);
     }
 }
