@@ -78,6 +78,7 @@ jobs:
             dnf install -y --setopt=install_weak_deps=False shim-x64 >/dev/null
             cp -f /boot/efi/EFI/fedora/shimx64.efi /out/shimx64.efi
             cp -f /boot/efi/EFI/fedora/mmx64.efi   /out/mmx64.efi
+            chmod 644 /out/shimx64.efi /out/mmx64.efi
           '
           [[ -f "$TMP_MOK/shim16/shimx64.efi" && -f "$TMP_MOK/shim16/mmx64.efi" ]] \
             || { echo "ERROR: Failed extracting Microsoft dual-signed shimx64.efi/mmx64.efi from fedora:latest" >&2; exit 1; }
