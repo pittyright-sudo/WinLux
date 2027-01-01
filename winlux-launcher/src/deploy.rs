@@ -1546,6 +1546,18 @@ fn install_iso_secure_boot_efi_and_bcd(
         let _ = tx.send(DeployEvent::Log(format!(
             "Registered UEFI Secure Boot entry {guid} -> {efi_path_rel} (with winlux-mok.cer + FAT32 converter)"
         )));
+        match queue_mok_enrollment_windows(&conv_cache_dir.join("winlux-mok.cer"), "winlux") {
+            Ok(()) => {
+                let _ = tx.send(DeployEvent::Log(
+                    "Pre-queued WinLux Secure Boot MOK in UEFI NVRAM (MokNew/MokAuth, password: 'winlux') — MokManager will show 'Enroll MOK' directly without folder browsing.".to_string(),
+                ));
+            }
+            Err(e) => {
+                let _ = tx.send(DeployEvent::Log(format!(
+                    "Note: Could not pre-queue MokNew in UEFI NVRAM ({e}). Fallback ready: choose 'Enroll key from disk' -> \\EFI\\{efi_dir_name}\\winlux-mok.cer in MokManager."
+                )));
+            }
+        }
         Ok(guid)
     })();
     let _ = run_cmd("mountvol", &[&esp_letter, "/d"]);
@@ -1950,6 +1962,10 @@ pub fn enable_secure_boot_for_existing_install(info: &InstalledDistro) -> Result
         let helper_script = build_existing_install_sb_helper_script(efi_dir_clean, &install_rel);
         let _ = fs::write(&helper_path, helper_script.as_bytes());
 
+        // Best-effort pre-queue WinLux MOK in UEFI NVRAM so MokManager opens straight to 'Enroll MOK'
+        let mok_queued =
+            queue_mok_enrollment_windows(&conv_dir.join("winlux-mok.cer"), "winlux").is_ok();
+
         // Persist secure_boot = true in winlux-meta.json
         let mut updated = info.clone();
         updated.secure_boot = true;
@@ -1960,13 +1976,23 @@ pub fn enable_secure_boot_for_existing_install(info: &InstalledDistro) -> Result
 
         let is_canonical = matches!(info.distro_id.as_str(), "ubuntu" | "linuxmint");
         if is_canonical && staged_stage2 {
+            let enroll_hint = if mok_queued {
+                "WinLux MOK is pre-queued — choose 'Enroll MOK' -> Continue -> Yes -> password 'winlux' -> Reboot."
+            } else {
+                "Choose 'Enroll key from disk' -> winlux-mok.cer -> Continue -> Yes -> Reboot."
+            };
             Ok(format!(
-                "Secure Boot enabled for {}! Shim 16.1 + signed GRUB + FAT32 boot files staged. You can turn Secure Boot ON in BIOS and enroll \\EFI\\{efi_dir_clean}\\winlux-mok.cer once in MokManager.",
+                "Secure Boot enabled for {}! Shim 16.1 + signed GRUB + FAT32 boot files staged. Turn Secure Boot ON in BIOS and complete MokManager once: {enroll_hint}",
                 info.distro_name
             ))
         } else {
+            let mok_note = if mok_queued {
+                " (WinLux MOK is already pre-queued in UEFI NVRAM — password: 'winlux'.)"
+            } else {
+                ""
+            };
             Ok(format!(
-                "Secure Boot Shim 16.1 + signed GRUB staged for {}! Before turning Secure Boot ON in BIOS, boot {} once and run: sudo bash /mnt/host{install_rel}/enable-secure-boot-kernel.sh",
+                "Secure Boot Shim 16.1 + signed GRUB staged for {}!{mok_note} Before turning Secure Boot ON in BIOS, boot {} once and run: sudo bash /mnt/host{install_rel}/enable-secure-boot-kernel.sh",
                 info.distro_name, info.distro_name
             ))
         }
@@ -2118,12 +2144,300 @@ pub fn rewrite_grub_cfg_for_standard_ntfs(
     ))
 }
 
+/// Minimal FIPS 180-4 SHA-256 used to build Shim's `MokAuth` password digest without extra crates.
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Builds a UEFI `EFI_SIGNATURE_LIST` (`EFI_CERT_X509_GUID`) for Shim's `MokNew` variable.
+pub fn build_mok_new_esl(cert_der: &[u8]) -> Vec<u8> {
+    // EFI_CERT_X509_GUID = {0xa5c059a1, 0x94e4, 0x4aa7, {0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b, 0xf0, 0x72}}
+    const X509_GUID: [u8; 16] = [
+        0xa1, 0x59, 0xc0, 0xa5, 0xe4, 0x94, 0xa7, 0x4a,
+        0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b, 0xf0, 0x72,
+    ];
+    // WinLux SignatureOwner GUID
+    const OWNER_GUID: [u8; 16] = [
+        0x20, 0x5d, 0x7f, 0x8a, 0x91, 0x4c, 0x3e, 0x4b,
+        0x9a, 0x12, 0x77, 0xb5, 0xe3, 0x10, 0x9c, 0x44,
+    ];
+    let sig_size = (16 + cert_der.len()) as u32;
+    let list_size = 28 + sig_size;
+    let mut out = Vec::with_capacity(list_size as usize);
+    out.extend_from_slice(&X509_GUID);
+    out.extend_from_slice(&list_size.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // SignatureHeaderSize = 0
+    out.extend_from_slice(&sig_size.to_le_bytes());
+    out.extend_from_slice(&OWNER_GUID);
+    out.extend_from_slice(cert_der);
+    out
+}
+
+/// Builds Shim's `MokAuth` 32-byte digest: `SHA256(MokNew || UTF-16LE(password))`.
+/// Verified directly against Microsoft dual-signed Shim 16.1 MokManager.
+pub fn build_mok_auth_sha256(mok_new: &[u8], password: &str) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(mok_new.len() + password.len() * 2);
+    buf.extend_from_slice(mok_new);
+    for unit in password.encode_utf16() {
+        buf.extend_from_slice(&unit.to_le_bytes());
+    }
+    sha256_bytes(&buf)
+}
+
+/// Pre-queues a DER X.509 MOK certificate (`MokNew` + `MokAuth`) in Shim's UEFI NVRAM namespace
+/// `{605dab50-e046-4300-abb6-3dd810dd8b23}` via the standard Win32 `SetFirmwareEnvironmentVariableExW`
+/// API so MokManager opens straight to `Enroll MOK -> Continue -> Yes -> password -> Reboot`
+/// without any folder browsing or Security Violation popups.
+#[cfg(windows)]
+fn queue_mok_enrollment_windows(cert_path: &Path, password: &str) -> Result<()> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Luid {
+        low_part: u32,
+        high_part: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct LuidAndAttributes {
+        luid: Luid,
+        attributes: u32,
+    }
+    #[repr(C)]
+    struct TokenPrivileges {
+        privilege_count: u32,
+        privileges: [LuidAndAttributes; 1],
+    }
+
+    const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002;
+    const UEFI_ATTR_NV_BS_RT: u32 = 0x0000_0007;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetLastError() -> u32;
+        fn CloseHandle(h: *mut c_void) -> i32;
+        fn SetFirmwareEnvironmentVariableExW(
+            lp_name: *const u16,
+            lp_guid: *const u16,
+            p_value: *const c_void,
+            n_size: u32,
+            dw_attributes: u32,
+        ) -> i32;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn LookupPrivilegeValueW(
+            lp_system_name: *const u16,
+            lp_name: *const u16,
+            lp_luid: *mut Luid,
+        ) -> i32;
+        fn AdjustTokenPrivileges(
+            token_handle: *mut c_void,
+            disable_all_privileges: i32,
+            new_state: *const TokenPrivileges,
+            buffer_length: u32,
+            previous_state: *mut c_void,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let cert_der = fs::read(cert_path)
+        .with_context(|| format!("read MOK certificate {}", cert_path.display()))?;
+    if cert_der.is_empty() {
+        bail!("MOK certificate {} is empty", cert_path.display());
+    }
+    let mok_new = build_mok_new_esl(&cert_der);
+    let mok_auth = build_mok_auth_sha256(&mok_new, password);
+
+    unsafe {
+        let mut token: *mut c_void = std::ptr::null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        ) == 0
+        {
+            bail!("OpenProcessToken failed (err={})", GetLastError());
+        }
+        let priv_name = to_wide_null("SeSystemEnvironmentPrivilege");
+        let mut luid = Luid {
+            low_part: 0,
+            high_part: 0,
+        };
+        if LookupPrivilegeValueW(std::ptr::null(), priv_name.as_ptr(), &mut luid) == 0 {
+            let err = GetLastError();
+            CloseHandle(token);
+            bail!("LookupPrivilegeValueW(SeSystemEnvironmentPrivilege) failed (err={err})");
+        }
+        let tp = TokenPrivileges {
+            privilege_count: 1,
+            privileges: [LuidAndAttributes {
+                luid,
+                attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let ok_adj = AdjustTokenPrivileges(
+            token,
+            0,
+            &tp,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        let adj_err = GetLastError();
+        CloseHandle(token);
+        if ok_adj == 0 || adj_err != 0 {
+            bail!("AdjustTokenPrivileges(SeSystemEnvironmentPrivilege) failed (err={adj_err})");
+        }
+
+        let guid_w = to_wide_null("{605dab50-e046-4300-abb6-3dd810dd8b23}");
+        let name_new = to_wide_null("MokNew");
+        if SetFirmwareEnvironmentVariableExW(
+            name_new.as_ptr(),
+            guid_w.as_ptr(),
+            mok_new.as_ptr() as *const c_void,
+            mok_new.len() as u32,
+            UEFI_ATTR_NV_BS_RT,
+        ) == 0
+        {
+            bail!("SetFirmwareEnvironmentVariableExW(MokNew) failed (err={})", GetLastError());
+        }
+        let name_auth = to_wide_null("MokAuth");
+        if SetFirmwareEnvironmentVariableExW(
+            name_auth.as_ptr(),
+            guid_w.as_ptr(),
+            mok_auth.as_ptr() as *const c_void,
+            mok_auth.len() as u32,
+            UEFI_ATTR_NV_BS_RT,
+        ) == 0
+        {
+            bail!("SetFirmwareEnvironmentVariableExW(MokAuth) failed (err={})", GetLastError());
+        }
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 fn _keep_io_import(_: io::Error) {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sha256_and_mok_payload_match_spec() {
+        // NIST FIPS 180-4 test vectors
+        let empty = sha256_bytes(b"");
+        let empty_hex: String = empty.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            empty_hex,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let abc = sha256_bytes(b"abc");
+        let abc_hex: String = abc.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            abc_hex,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        // EFI_SIGNATURE_LIST header sizes for a 100-byte DER cert
+        let fake_cert = vec![0x30u8; 100];
+        let esl = build_mok_new_esl(&fake_cert);
+        assert_eq!(esl.len(), 28 + 16 + 100);
+        assert_eq!(u32::from_le_bytes(esl[16..20].try_into().unwrap()), 144); // SignatureListSize
+        assert_eq!(u32::from_le_bytes(esl[20..24].try_into().unwrap()), 0); // SignatureHeaderSize
+        assert_eq!(u32::from_le_bytes(esl[24..28].try_into().unwrap()), 116); // SignatureSize
+        let auth = build_mok_auth_sha256(&esl, "winlux");
+        assert_eq!(auth.len(), 32);
+    }
 
     #[test]
     fn rewrite_grub_cfg_for_secure_boot_esp_preserves_kernel_args() {

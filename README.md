@@ -120,14 +120,16 @@ WinLux supports booting persistent Linux installs with **UEFI Secure Boot ON** (
    - **Ubuntu / Linux Mint:** Kernels are already Canonical-signed — trusted automatically with **no second key enrollment**.
    - **CachyOS / Arch / Fedora:** During Boot 1, WinLux generates a unique per-PC RSA-2048 MOK key (`mok.key` root-only `0600`), signs `vmlinuz`, stages `winlux-os-mok.cer` on the ESP, queues `mokutil --import`, and automatically re-signs future kernel updates inside `winlux-sync-boot`.
 
-### One-Time MokManager Steps
+### One-Time MokManager Steps (No Folder Browsing)
+
+WinLux pre-queues its MOK certificate into Shim's UEFI NVRAM namespace (`MokNew` / `MokAuth`) directly from Windows using the standard Win32 `SetFirmwareEnvironmentVariableExW` API — **no Security Violation popups and no disk/folder browsing** on UEFI PCs!
 
 | Boot | What You See | What To Do |
 | :---: | :--- | :--- |
-| **Boot 1** *(once per PC)* | Blue **MokManager** screen (`Verification failed: (0x1A) Security Violation` → `[OK]`) | Press **Enter** → **Enroll key from disk** → `\EFI\WinLux-<id>\winlux-mok.cer` → **Continue** → **Yes** → **Reboot**. *(Reused for all future WinLux installs on this PC.)* |
-| **Boot 2** *(CachyOS / Arch / Fedora only)* | Blue **MokManager** (`Enroll MOK`) | Select **Enroll MOK** → **Continue** → **Yes** → password **`winlux`** → **Reboot**. *(Missed the 10-second timer? GRUB automatically falls back to **`Enroll Secure Boot Key (MokManager)`**!)* |
+| **Boot 1** *(once per PC)* | Blue **MokManager** screen (`Press any key to perform MOK management`) | Press any key within 10s → **Enroll MOK** → **Continue** → **Yes** → password **`winlux`** → **Reboot**. *(Done once per PC. Fallback if OEM BIOS blocks NVRAM writes: **Enroll key from disk** → `\EFI\WinLux-<id>\winlux-mok.cer`.)* |
+| **Boot 2** *(CachyOS / Arch / Fedora only)* | Blue **MokManager** (`Enroll MOK`) | Select **Enroll MOK** → **Continue** → **Yes** → password **`winlux`** → **Reboot**. *(Missed the 10-second timer? GRUB automatically offers **`Enroll Secure Boot Key (MokManager)`**!)* |
 
-![MokManager Key Selection](assets/screenshots/secure-boot-mokmanager.png)
+![MokManager Enroll MOK](assets/screenshots/secure-boot-mokmanager.png)
 
 ### Upgrading an Existing Install (No Reinstall Needed)
 

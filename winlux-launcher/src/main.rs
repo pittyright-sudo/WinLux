@@ -3761,9 +3761,9 @@ impl WinLuxApp {
                 ui.add_space(4.0);
                 let efi_dir = self.state.efi_dir_name();
                 for step_line in [
-                    "1. On first reboot into WinLux, the blue MokManager screen opens automatically.",
+                    "1. On first reboot into WinLux, the blue MokManager screen opens automatically (press any key within 10s).",
                     &format!(
-                        "2. Choose 'Enroll key from disk'  ->  open \\EFI\\{efi_dir}\\  ->  select 'winlux-mok.cer'  ->  Continue  ->  Yes  ->  Reboot."
+                        "2. Choose 'Enroll MOK'  ->  Continue  ->  Yes  ->  enter password 'winlux'  ->  Reboot. (If your BIOS blocks NVRAM pre-queue, use 'Enroll key from disk' -> \\EFI\\{efi_dir}\\winlux-mok.cer instead.)"
                     ),
                     "3. WinLux Converter runs once (2-5 min) and installs your persistent Linux OS.",
                     "4. CachyOS / Arch / Fedora only: on the second boot, MokManager prompts once more for your PC's unique kernel key -> choose 'Enroll MOK' -> Continue -> Yes -> password 'winlux' -> Reboot. (Ubuntu / Mint skips this step.)",
@@ -4562,7 +4562,7 @@ impl WinLuxApp {
                     );
                     ui.add_space(4.0);
                     for line in [
-                        "1. First boot opens MokManager (blue screen): choose 'Enroll key from disk' -> \\EFI\\WinLux-<id>\\winlux-mok.cer -> Continue -> Yes -> Reboot. (Done ONCE per PC — reused for all future installs.)",
+                        "1. First boot opens MokManager (press any key within 10s): WinLux pre-queues its MOK from Windows so you just pick 'Enroll MOK' -> Continue -> Yes -> password 'winlux' -> Reboot — no folder browsing! (Fallback if BIOS locks NVRAM: 'Enroll key from disk' -> \\EFI\\WinLux-<id>\\winlux-mok.cer.)",
                         "2. WinLux Converter runs once, installs your distro, and (for CachyOS / Arch / Fedora) generates a unique per-PC kernel key in /etc/winlux-sb/.",
                         "3. Second boot (CachyOS / Arch / Fedora only): MokManager prompts once for your PC's kernel key -> 'Enroll MOK' -> Continue -> Yes -> password 'winlux' -> Reboot. (Ubuntu / Mint skips this — already Canonical-signed!)",
                         "4. Missed the 10-second prompt? GRUB automatically offers 'Enroll Secure Boot Key (MokManager)' right in the boot menu.",
