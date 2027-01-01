@@ -1774,6 +1774,10 @@ pub fn rewrite_grub_cfg_for_secure_boot_esp(
            linux \"($esp)/EFI/{clean_efi}/vmlinuz\" {args}\n\
            initrd \"($esp)/EFI/{clean_efi}/initramfs.img\"\n\
          }}\n\n\
+         menuentry \"Enroll Secure Boot Key (MokManager)\" {{\n\
+           search --no-floppy --file --set=esp \"/EFI/{clean_efi}/mmx64.efi\"\n\
+           chainloader \"($esp)/EFI/{clean_efi}/mmx64.efi\"\n\
+         }}\n\n\
          menuentry \"Return to Windows Boot Manager\" {{\n\
            search --no-floppy --file --set=win_esp /EFI/Microsoft/Boot/bootmgfw.efi\n\
            chainloader ($win_esp)/EFI/Microsoft/Boot/bootmgfw.efi\n\

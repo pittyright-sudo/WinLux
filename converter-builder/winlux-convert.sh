@@ -1491,6 +1491,11 @@ menuentry "WinLux - ${DISTRO_NAME} (Persistent - Secure Boot)" {
   initrd "(\$esp)/EFI/${EFI_DIR}/initramfs.img"
 }
 
+menuentry "Enroll Secure Boot Key (MokManager)" {
+  search --no-floppy --file --set=esp "/EFI/${EFI_DIR}/mmx64.efi"
+  chainloader "(\$esp)/EFI/${EFI_DIR}/mmx64.efi"
+}
+
 menuentry "Return to Windows Boot Manager" {
   search --no-floppy --file --set=win_esp /EFI/Microsoft/Boot/bootmgfw.efi
   chainloader (\$win_esp)/EFI/Microsoft/Boot/bootmgfw.efi

@@ -744,6 +744,10 @@ pub fn generate_converter_grub_cfg(state: &WinLuxState) -> String {
                linux \"($esp)/EFI/{efi_dir}/vmlinuz-converter\" winlux_host_uuid={host_uuid} winlux_convert={conv_json_arg} rw\n\
                initrd \"($esp)/EFI/{efi_dir}/initramfs-converter.img\"\n\
              }}\n\n\
+             menuentry \"Enroll Secure Boot Key (MokManager)\" {{\n\
+               search --no-floppy --file --set=esp /EFI/{efi_dir}/mmx64.efi\n\
+               chainloader \"($esp)/EFI/{efi_dir}/mmx64.efi\"\n\
+             }}\n\n\
              menuentry \"Return to Windows Boot Manager\" {{\n\
                search --no-floppy --file --set=win_esp /EFI/Microsoft/Boot/bootmgfw.efi\n\
                chainloader ($win_esp)/EFI/Microsoft/Boot/bootmgfw.efi\n\

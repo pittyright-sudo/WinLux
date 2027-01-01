@@ -98,7 +98,11 @@ find "$WORK/root/opt/winlux/hooks" -type f -exec sed -i 's/\r$//' {} +
 install -Dm755 "$SCRIPT_DIR/winlux-convert.sh" "$WORK/root/init"
 sed -i 's/\r$//' "$WORK/root/init"
 
-# Prune unneeded directories and heavy non-storage kernel drivers (sound, gpu, net, wireless, bluetooth, media)
+# Prune unneeded directories and heavy non-storage kernel drivers (sound, gpu, net, wireless,
+# bluetooth, media, enterprise/network filesystems) so Stage-1 fits easily even on tight 100 MiB
+# Windows 11 EFI System Partitions when Secure Boot is ON.
+# All storage, NVMe, AHCI, VMD, USB/UAS, SD/MMC, VirtIO, HID/keyboard, loop, ntfs3, fuse,
+# exfat, vfat, ext4, btrfs, squashfs, erofs, iso9660, and efivarfs modules are strictly preserved.
 rm -rf "$WORK/root/boot" \
        "$WORK/root/usr/share/doc" \
        "$WORK/root/usr/share/man" \
@@ -121,7 +125,45 @@ for drop in \
   "$MODROOT/drivers/gpu/drm/nouveau" \
   "$MODROOT/drivers/gpu/drm/i915" \
   "$MODROOT/drivers/gpu/drm/xe" \
-  "$MODROOT/drivers/gpu/drm/radeon"; do
+  "$MODROOT/drivers/gpu/drm/radeon" \
+  "$MODROOT/drivers/hwmon" \
+  "$MODROOT/drivers/iio" \
+  "$MODROOT/drivers/leds" \
+  "$MODROOT/drivers/nfc" \
+  "$MODROOT/drivers/regulator" \
+  "$MODROOT/drivers/thermal" \
+  "$MODROOT/drivers/watchdog" \
+  "$MODROOT/drivers/input/touchscreen" \
+  "$MODROOT/drivers/input/joystick" \
+  "$MODROOT/drivers/input/tablet" \
+  "$MODROOT/drivers/atm" \
+  "$MODROOT/drivers/firewire" \
+  "$MODROOT/drivers/greybus" \
+  "$MODROOT/drivers/memstick" \
+  "$MODROOT/drivers/mtd" \
+  "$MODROOT/drivers/parport" \
+  "$MODROOT/drivers/pcmcia" \
+  "$MODROOT/drivers/scsi/bnx2fc" \
+  "$MODROOT/drivers/scsi/bnx2i" \
+  "$MODROOT/drivers/scsi/cxgbi" \
+  "$MODROOT/drivers/scsi/lpfc" \
+  "$MODROOT/drivers/scsi/qedf" \
+  "$MODROOT/drivers/scsi/qedi" \
+  "$MODROOT/drivers/scsi/qla2xxx" \
+  "$MODROOT/drivers/scsi/qla4xxx" \
+  "$MODROOT/drivers/target" \
+  "$MODROOT/fs/bcachefs" \
+  "$MODROOT/fs/ceph" \
+  "$MODROOT/fs/cifs" \
+  "$MODROOT/fs/gfs2" \
+  "$MODROOT/fs/jfs" \
+  "$MODROOT/fs/nfs" \
+  "$MODROOT/fs/nfsd" \
+  "$MODROOT/fs/ocfs2" \
+  "$MODROOT/fs/reiserfs" \
+  "$MODROOT/fs/smb" \
+  "$MODROOT/fs/ubifs" \
+  "$MODROOT/fs/xfs"; do
   rm -rf "$drop" 2>/dev/null || true
 done
 

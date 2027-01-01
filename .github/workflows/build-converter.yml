@@ -213,11 +213,24 @@ jobs:
           - Contains **zero** third-party desktop distro images.
           EOF
 
-          gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1 \
-            && gh release edit "$TAG" -R "${{ github.repository }}" --target "${{ github.sha }}" --title "WinLux Universal ISO Converter" --prerelease --notes-file /tmp/converter-notes.md \
-            || gh release create "$TAG" -R "${{ github.repository }}" --target "${{ github.sha }}" --title "WinLux Universal ISO Converter" --prerelease --notes-file /tmp/converter-notes.md
+          retry_gh() {
+            local attempt=1
+            until "$@"; do
+              if (( attempt >= 4 )); then
+                echo "ERROR: command failed after $attempt attempts: $*" >&2
+                return 1
+              fi
+              echo "Transient GitHub API error (attempt $attempt/4); retrying in $((attempt * 5))s..." >&2
+              sleep $((attempt * 5))
+              attempt=$((attempt + 1))
+            done
+          }
 
-          gh release upload "$TAG" -R "${{ github.repository }}" --clobber \
+          gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1 \
+            && retry_gh gh release edit "$TAG" -R "${{ github.repository }}" --target "${{ github.sha }}" --title "WinLux Universal ISO Converter" --prerelease --notes-file /tmp/converter-notes.md \
+            || retry_gh gh release create "$TAG" -R "${{ github.repository }}" --target "${{ github.sha }}" --title "WinLux Universal ISO Converter" --prerelease --notes-file /tmp/converter-notes.md
+
+          retry_gh gh release upload "$TAG" -R "${{ github.repository }}" --clobber \
             "$PWD/out-converter/vmlinuz-converter" \
             "$PWD/out-converter/initramfs-converter.img" \
             "$PWD/out-converter/winlux-grubx64.efi" \
@@ -226,5 +239,5 @@ jobs:
             "$PWD/out-converter/winlux-mok.cer"
 
           # Publish SHA256SUMS.txt last so clients never see a new manifest before the binaries finish uploading
-          gh release upload "$TAG" -R "${{ github.repository }}" --clobber \
+          retry_gh gh release upload "$TAG" -R "${{ github.repository }}" --clobber \
             "$PWD/out-converter/SHA256SUMS.txt"
