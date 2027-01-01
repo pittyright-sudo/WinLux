@@ -1961,12 +1961,12 @@ pub fn enable_secure_boot_for_existing_install(info: &InstalledDistro) -> Result
         let is_canonical = matches!(info.distro_id.as_str(), "ubuntu" | "linuxmint");
         if is_canonical && staged_stage2 {
             Ok(format!(
-                "Secure Boot enabled for {}! Shim + signed GRUB + FAT32 boot files staged. You can turn Secure Boot ON in BIOS and enroll \\EFI\\{efi_dir_clean}\\winlux-mok.cer once in MokManager.",
+                "Secure Boot enabled for {}! Shim 16.1 + signed GRUB + FAT32 boot files staged. You can turn Secure Boot ON in BIOS and enroll \\EFI\\{efi_dir_clean}\\winlux-mok.cer once in MokManager.",
                 info.distro_name
             ))
         } else {
             Ok(format!(
-                "Secure Boot Shim + signed GRUB staged for {}! Before turning Secure Boot ON in BIOS, boot {} once and run: sudo bash /mnt/host{install_rel}/enable-secure-boot-kernel.sh",
+                "Secure Boot Shim 16.1 + signed GRUB staged for {}! Before turning Secure Boot ON in BIOS, boot {} once and run: sudo bash /mnt/host{install_rel}/enable-secure-boot-kernel.sh",
                 info.distro_name, info.distro_name
             ))
         }
@@ -1974,10 +1974,148 @@ pub fn enable_secure_boot_for_existing_install(info: &InstalledDistro) -> Result
     #[cfg(not(windows))]
     {
         Ok(format!(
-            "Preview mode: would upgrade {} to UEFI Secure Boot (Shim + signed GRUB).",
+            "Preview mode: would upgrade {} to UEFI Secure Boot (Shim 16.1 + signed GRUB).",
             info.distro_name
         ))
     }
+}
+
+/// Reverts an installation from UEFI Secure Boot (`shimx64.efi` + FAT32 ESP kernel) back to
+/// standard Secure Boot OFF boot (`grubx64.efi` + NTFS kernel) without touching Linux data.
+pub fn disable_secure_boot_for_existing_install(info: &InstalledDistro) -> Result<String> {
+    #[cfg(windows)]
+    {
+        let efi_dir_clean = info
+            .efi_dir
+            .trim_start_matches(['\\', '/'])
+            .trim_start_matches("EFI\\")
+            .trim_start_matches("EFI/");
+        if efi_dir_clean.is_empty() {
+            bail!("Installation metadata is missing an EFI directory.");
+        }
+        let guid = info
+            .boot_guid
+            .as_deref()
+            .context("No UEFI boot GUID recorded for this installation.")?;
+
+        let install_dir = PathBuf::from(&info.install_dir);
+        let install_rel = crate::model::win_path_to_linux_rel(&info.install_dir)
+            .unwrap_or_else(|| format!("/WinLux/{}", info.distro_id));
+
+        let esp_letter = pick_free_esp_letter()?;
+        run_cmd("mountvol", &[&esp_letter, "/s"]).with_context(|| {
+            format!("mount EFI System Partition at {esp_letter} (run WinLux as Administrator)")
+        })?;
+        let efi_dst = PathBuf::from(format!("{esp_letter}\\EFI\\{efi_dir_clean}"));
+        let res = (|| -> Result<()> {
+            // Reclaim FAT32 ESP kernel/initramfs copies if present
+            let _ = fs::remove_file(efi_dst.join("vmlinuz"));
+            let _ = fs::remove_file(efi_dst.join("initramfs.img"));
+            let _ = fs::remove_file(efi_dst.join("vmlinuz-converter"));
+            let _ = fs::remove_file(efi_dst.join("initramfs-converter.img"));
+
+            let existing_cfg = fs::read_to_string(efi_dst.join("grub.cfg"))
+                .or_else(|_| fs::read_to_string(install_dir.join("grub.cfg")))
+                .unwrap_or_default();
+            if let Some(ntfs_cfg) = rewrite_grub_cfg_for_standard_ntfs(
+                &existing_cfg,
+                &info.distro_name,
+                &install_rel,
+            ) {
+                let _ = fs::write(efi_dst.join("grub.cfg"), &ntfs_cfg);
+                let _ = fs::write(install_dir.join("grub.cfg"), &ntfs_cfg);
+            }
+
+            let efi_path_rel = format!("\\EFI\\{efi_dir_clean}\\grubx64.efi");
+            run_cmd("bcdedit", &["/set", guid, "path", &efi_path_rel])
+                .with_context(|| format!("restore UEFI entry {guid} -> {efi_path_rel}"))?;
+            Ok(())
+        })();
+        let _ = run_cmd("mountvol", &[&esp_letter, "/d"]);
+        res?;
+
+        let mut updated = info.clone();
+        updated.secure_boot = false;
+        let _ = fs::write(
+            install_dir.join("winlux-meta.json"),
+            serde_json::to_string_pretty(&updated)?,
+        );
+
+        Ok(format!(
+            "Reverted {} to standard boot (\\EFI\\{efi_dir_clean}\\grubx64.efi). Your Linux data is untouched; disable Secure Boot in BIOS to boot.",
+            info.distro_name
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(format!(
+            "Preview mode: would revert {} to standard Secure Boot OFF boot.",
+            info.distro_name
+        ))
+    }
+}
+
+/// Rewrites a FAT32 ESP Secure Boot `grub.cfg` back to standard NTFS Stage-2 boot while
+/// preserving all kernel command-line parameters (`root=UUID=...`, `winlux_loop=...`, etc.).
+pub fn rewrite_grub_cfg_for_standard_ntfs(
+    existing_cfg: &str,
+    distro_name: &str,
+    install_rel: &str,
+) -> Option<String> {
+    let linux_line = existing_cfg
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("linux ") && l.contains("winlux_loop="))?;
+
+    let after_linux = linux_line.strip_prefix("linux ")?.trim_start();
+    let args = if let Some(rest) = after_linux.strip_prefix('"') {
+        let end_quote = rest.find('"')?;
+        rest[end_quote + 1..].trim()
+    } else {
+        let ws = after_linux.find(char::is_whitespace)?;
+        after_linux[ws..].trim()
+    };
+    if args.is_empty() {
+        return None;
+    }
+
+    let host_uuid = args
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("winlux_host_uuid="))
+        .unwrap_or("");
+    let boot_k = format!("{}/boot/vmlinuz", install_rel.trim_end_matches('/'));
+    let boot_i = format!("{}/boot/initramfs.img", install_rel.trim_end_matches('/'));
+    let search_line = if host_uuid.is_empty() {
+        format!("  search --no-floppy --file --set=host \"{boot_k}\"")
+    } else {
+        format!(
+            "  search --no-floppy --fs-uuid --set=host {host_uuid}\n  if [ -z \"$host\" ]; then search --no-floppy --file --set=host \"{boot_k}\"; fi"
+        )
+    };
+
+    Some(format!(
+        "insmod part_gpt\n\
+         insmod part_msdos\n\
+         insmod fat\n\
+         insmod exfat\n\
+         insmod ntfs\n\
+         insmod ext2\n\
+         insmod btrfs\n\
+         insmod loopback\n\
+         insmod all_video\n\
+         set gfxpayload=keep\n\
+         set timeout=3\n\
+         set default=0\n\n\
+         menuentry \"WinLux - {distro_name} (Persistent)\" {{\n\
+         {search_line}\n\
+           linux \"($host){boot_k}\" {args}\n\
+           initrd \"($host){boot_i}\"\n\
+         }}\n\n\
+         menuentry \"Return to Windows Boot Manager\" {{\n\
+           search --no-floppy --file --set=win_esp /EFI/Microsoft/Boot/bootmgfw.efi\n\
+           chainloader ($win_esp)/EFI/Microsoft/Boot/bootmgfw.efi\n\
+         }}\n"
+    ))
 }
 
 #[allow(dead_code)]
@@ -2005,5 +2143,14 @@ menuentry "WinLux - CachyOS (Persistent)" {
         assert!(out.contains("usb-storage.quirks=0bda:9210:u rw quiet"));
         assert!(out.contains("initrd \"($esp)/EFI/WinLux-cachyos/initramfs.img\""));
         assert!(!out.contains("insmod ntfs"));
+
+        // Verify 100% lossless round-trip back to standard Secure Boot OFF NTFS boot
+        let reverted = rewrite_grub_cfg_for_standard_ntfs(&out, "CachyOS", "/WinLux/Cachy OS")
+            .expect("should revert grub.cfg back to NTFS");
+        assert!(reverted.contains("insmod ntfs"));
+        assert!(reverted.contains("search --no-floppy --fs-uuid --set=host 9A8A7F688A7F3FB5"));
+        assert!(reverted.contains("linux \"($host)/WinLux/Cachy OS/boot/vmlinuz\" root=UUID=1234-5678"));
+        assert!(reverted.contains("usb-storage.quirks=0bda:9210:u rw quiet"));
+        assert!(reverted.contains("Return to Windows Boot Manager"));
     }
 }

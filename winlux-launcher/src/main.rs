@@ -60,6 +60,7 @@ const COL_DIM: Color32 = Color32::from_rgb(92, 101, 117); // #5C6575
 enum NavTab {
     Dashboard,
     Install,
+    SecureBoot,
     Uninstall,
     Settings,
 }
@@ -133,6 +134,7 @@ struct WinLuxApp {
     drive_check_rx: Option<Receiver<sysprobe::DriveCheckOutcome>>,
     drive_check_running: Option<String>,
     drive_check_result: Option<sysprobe::DriveCheckOutcome>,
+    show_whats_new: bool,
     show_startup_guide: bool,
     show_linux_password: bool,
 }
@@ -243,6 +245,7 @@ impl WinLuxApp {
             drive_check_rx: None,
             drive_check_running: None,
             drive_check_result: None,
+            show_whats_new: true,
             show_startup_guide: true,
             show_linux_password: false,
         };
@@ -765,14 +768,15 @@ impl WinLuxApp {
 
         // Navigation Items
         let installed_count = self.snapshot.installed.len();
-        let nav_items = [
-            (NavTab::Dashboard, "Installed Distros", Some(installed_count)),
-            (NavTab::Install, "Install Distro", None),
-            (NavTab::Uninstall, "Uninstall", Some(installed_count)),
-            (NavTab::Settings, "Settings & Tools", None),
+        let nav_items: &[(NavTab, &str, Option<usize>, bool)] = &[
+            (NavTab::Dashboard, "Installed Distros", Some(installed_count), false),
+            (NavTab::Install, "Install Distro", None, false),
+            (NavTab::SecureBoot, "Secure Boot", None, true),
+            (NavTab::Uninstall, "Uninstall", Some(installed_count), false),
+            (NavTab::Settings, "Settings & Tools", None, false),
         ];
 
-        for (tab, label, count) in nav_items {
+        for &(tab, label, count, is_beta) in nav_items {
             let active = self.tab == tab;
             let fill = if active {
                 COL_ELEVATED
@@ -802,7 +806,11 @@ impl WinLuxApp {
                                 .strong()
                                 .color(if active { Color32::WHITE } else { COL_MUTED }),
                         );
-                        if let Some(n) = count {
+                        if is_beta {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                pill_badge(ui, "BETA", COL_WARNING, COL_WARNING_BG, false);
+                            });
+                        } else if let Some(n) = count {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let (fg, bg) = if n > 0 {
                                     (COL_PRIMARY, COL_PRIMARY_BG)
@@ -3183,17 +3191,20 @@ impl WinLuxApp {
                             self.state.secure_boot = false;
                         }
                         ui.add_space(4.0);
-                        ui.add_enabled(
-                            has_conv_sb,
-                            egui::Checkbox::new(
-                                &mut self.state.secure_boot,
-                                if has_conv_sb {
-                                    "Enable UEFI Secure Boot (Microsoft-signed Shim + MOK)"
-                                } else {
-                                    "Enable UEFI Secure Boot (click 'Update Converter' in Step 1 first)"
-                                },
-                            ),
-                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_enabled(
+                                has_conv_sb,
+                                egui::Checkbox::new(
+                                    &mut self.state.secure_boot,
+                                    if has_conv_sb {
+                                        "Enable UEFI Secure Boot (Microsoft-signed Shim 16.1 + MOK)"
+                                    } else {
+                                        "Enable UEFI Secure Boot (click 'Update Converter' in Step 1 first)"
+                                    },
+                                ),
+                            );
+                            pill_badge(ui, "BETA", COL_WARNING, COL_WARNING_BG, false);
+                        });
                         if self.state.secure_boot {
                             ui.add(
                                 egui::Label::new(
@@ -4325,18 +4336,389 @@ impl eframe::App for WinLuxApp {
                                 WizardStep::ReviewAndInstall => self.render_step_review(ui),
                             });
                     }
+                    NavTab::SecureBoot => self.render_secure_boot_section(ui),
                     NavTab::Uninstall => self.render_uninstall_section(ui),
                     NavTab::Settings => self.render_settings(ui),
                 }
             });
 
-        if self.show_startup_guide {
+        if self.show_whats_new {
+            self.render_whats_new_modal(ctx);
+        } else if self.show_startup_guide {
             self.render_startup_guide_modal(ctx);
         }
     }
 }
 
 impl WinLuxApp {
+    fn render_whats_new_modal(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_whats_new = false;
+            return;
+        }
+
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("winlux_whats_new_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(Pos2::ZERO)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(195));
+            });
+
+        egui::Window::new("winlux_whats_new")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(540.0, 0.0))
+            .frame(
+                egui::Frame::new()
+                    .fill(COL_SURFACE)
+                    .stroke(Stroke::new(1.2_f32, COL_PRIMARY))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(500.0);
+                    ui.horizontal(|ui| {
+                        if let Some(logo) = &self.logo_tex {
+                            ui.add(egui::Image::new(logo).fit_to_exact_size(Vec2::splat(28.0)));
+                            ui.add_space(4.0);
+                        }
+                        ui.label(
+                            RichText::new("What's New in WinLux")
+                                .size(16.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        pill_badge(
+                            ui,
+                            &format!("v{APP_VERSION}"),
+                            COL_PRIMARY,
+                            COL_PRIMARY_BG,
+                            false,
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Latest user-focused improvements in this build:")
+                            .size(12.0)
+                            .color(COL_MUTED),
+                    );
+                    ui.add_space(10.0);
+                    paint_hairline(ui);
+                    ui.add_space(10.0);
+
+                    let highlights = [
+                        (
+                            "UEFI Secure Boot Support (Beta)",
+                            "Boot Linux with Secure Boot ON using Microsoft dual-signed Shim 16.1 (2011 + 2023 CA) + SBAT GRUB + per-PC kernel signing. Manage it anytime in the new Secure Boot sidebar tab — including one-click upgrade & revert for existing installs (no reinstall needed).",
+                        ),
+                        (
+                            "External USB SSD Reliability Fix",
+                            "Automatic USB bridge UAS-to-BOT fallback prevents I/O errors on external NVMe/SATA USB enclosures (such as Realtek RTL9210) without touching Windows.",
+                        ),
+                        (
+                            "Built-in Drive Health Check & Safe NTFS Protection",
+                            "Pre-install drive health check with one-click Repair Drive, plus zero force-mounting of dirty/hibernated NTFS volumes.",
+                        ),
+                        (
+                            "Smaller Converter & One-Click MokManager Recovery",
+                            "Trimmed converter fits even on standard 100 MiB Windows 11 ESPs, and GRUB now includes a one-click 'Enroll Secure Boot Key (MokManager)' fallback entry.",
+                        ),
+                    ];
+                    for (title, body) in highlights {
+                        egui::Frame::new()
+                            .fill(COL_ELEVATED)
+                            .stroke(Stroke::new(1.0_f32, COL_BORDER))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(title)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(COL_PRIMARY),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(body).size(11.5).color(COL_TEXT),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        ui.add_space(6.0);
+                    }
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(ghost_button("Open Secure Boot Tab")).clicked() {
+                            self.show_whats_new = false;
+                            self.show_startup_guide = false;
+                            self.tab = NavTab::SecureBoot;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(primary_button("Continue  >", Vec2::new(130.0, 34.0)))
+                                .clicked()
+                            {
+                                self.show_whats_new = false;
+                            }
+                        });
+                    });
+                });
+            });
+    }
+
+    fn render_secure_boot_section(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("UEFI Secure Boot")
+                            .size(24.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    pill_badge(ui, "BETA", COL_WARNING, COL_WARNING_BG, false);
+                });
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Keep Windows 11 Secure Boot ON while booting persistent Linux installs via Microsoft dual-signed Shim 16.1 + per-PC MOK signing.",
+                        )
+                        .size(12.0)
+                        .color(COL_MUTED),
+                    )
+                    .wrap(),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(ghost_button("Re-scan System")).clicked() {
+                    self.refresh_system();
+                }
+            });
+        });
+        ui.add_space(12.0);
+
+        let sb_assets_ready = bundle_dl::is_converter_secure_boot_ready();
+        if !sb_assets_ready {
+            alert_banner(
+                ui,
+                COL_WARNING,
+                COL_WARNING_BG,
+                "Update Converter required for Secure Boot (Shim 16.1).",
+                "Click 'Download / Update Converter' below to fetch Microsoft dual-signed shimx64.efi, mmx64.efi, and winlux-mok.cer.",
+            );
+            ui.add_space(8.0);
+            if !self.bundle_downloading
+                && ui
+                    .add(primary_button(
+                        "Download / Update Converter",
+                        Vec2::new(220.0, 34.0),
+                    ))
+                    .clicked()
+            {
+                self.trigger_converter_download(true);
+            }
+            ui.add_space(10.0);
+        } else if self.snapshot.secure_boot_enabled {
+            alert_banner(
+                ui,
+                COL_SUCCESS,
+                COL_SUCCESS_BG,
+                "UEFI Secure Boot is ON and Shim 16.1 assets are ready.",
+                "New Persistent ISO installs will enable Secure Boot automatically in Step 2, or upgrade any existing install below without reinstalling.",
+            );
+            ui.add_space(10.0);
+        } else {
+            alert_banner(
+                ui,
+                COL_PRIMARY,
+                COL_PRIMARY_BG,
+                "UEFI Secure Boot is currently OFF (Shim 16.1 assets are ready).",
+                "Existing Secure Boot OFF installs continue working identically. You can pre-upgrade any install below before turning Secure Boot ON in BIOS.",
+            );
+            ui.add_space(10.0);
+        }
+
+        egui::ScrollArea::vertical()
+            .id_salt("secure_boot_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // How It Works + Failure Fallbacks
+                surface_card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("How It Works (One-Time Setup)")
+                            .size(14.5)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.add_space(4.0);
+                    for line in [
+                        "1. First boot opens MokManager (blue screen): choose 'Enroll key from disk' -> \\EFI\\WinLux-<id>\\winlux-mok.cer -> Continue -> Yes -> Reboot. (Done ONCE per PC — reused for all future installs.)",
+                        "2. WinLux Converter runs once, installs your distro, and (for CachyOS / Arch / Fedora) generates a unique per-PC kernel key in /etc/winlux-sb/.",
+                        "3. Second boot (CachyOS / Arch / Fedora only): MokManager prompts once for your PC's kernel key -> 'Enroll MOK' -> Continue -> Yes -> password 'winlux' -> Reboot. (Ubuntu / Mint skips this — already Canonical-signed!)",
+                        "4. Missed the 10-second prompt? GRUB automatically offers 'Enroll Secure Boot Key (MokManager)' right in the boot menu.",
+                    ] {
+                        ui.add(
+                            egui::Label::new(RichText::new(line).size(11.5).color(COL_TEXT)).wrap(),
+                        );
+                        ui.add_space(2.0);
+                    }
+                    ui.add_space(6.0);
+                    paint_hairline(ui);
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Safety & Failure Fallbacks (Windows Always Protected)")
+                            .size(13.0)
+                            .strong()
+                            .color(COL_SUCCESS),
+                    );
+                    for line in [
+                        "• Windows stays your default OS at all times — simply restarting/power-cycling always returns straight to Windows.",
+                        "• 'Return to Windows Boot Manager' is always available in GRUB (Microsoft-signed, works with Secure Boot ON or OFF).",
+                        "• Upgrading an existing install is 100% reversible via 'Revert to Standard (SB OFF)' below without touching your Linux files.",
+                    ] {
+                        ui.add(
+                            egui::Label::new(RichText::new(line).size(11.5).color(COL_MUTED))
+                                .wrap(),
+                        );
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                // Manage Existing Installations
+                surface_card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Manage Existing Installations (No Reinstall Required)")
+                            .size(14.5)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.add_space(6.0);
+                    let installed = self.snapshot.installed.clone();
+                    if installed.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "No existing WinLux installations detected. Go to Install Distro to create a new install with Secure Boot (Beta).",
+                            )
+                            .size(12.0)
+                            .color(COL_MUTED),
+                        );
+                    } else {
+                        for info in &installed {
+                            egui::Frame::new()
+                                .fill(COL_ELEVATED)
+                                .stroke(Stroke::new(1.0_f32, COL_BORDER))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    RichText::new(&info.distro_name)
+                                                        .size(13.5)
+                                                        .strong()
+                                                        .color(Color32::WHITE),
+                                                );
+                                                if info.secure_boot {
+                                                    pill_badge(
+                                                        ui,
+                                                        "Secure Boot ON",
+                                                        COL_SUCCESS,
+                                                        COL_SUCCESS_BG,
+                                                        false,
+                                                    );
+                                                } else {
+                                                    pill_badge(
+                                                        ui,
+                                                        "Standard (SB OFF)",
+                                                        COL_MUTED,
+                                                        COL_SURFACE,
+                                                        false,
+                                                    );
+                                                }
+                                            });
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}  |  {}",
+                                                    info.install_dir, info.efi_dir
+                                                ))
+                                                .size(11.0)
+                                                .color(COL_MUTED),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if info.secure_boot {
+                                                    if ui
+                                                        .add(warning_button(
+                                                            "Revert to Standard (SB OFF)",
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        match deploy::disable_secure_boot_for_existing_install(info) {
+                                                            Ok(msg) => {
+                                                                self.set_toast(ToastKind::Success, msg);
+                                                                self.refresh_system();
+                                                            }
+                                                            Err(err) => {
+                                                                self.set_toast(
+                                                                    ToastKind::Error,
+                                                                    format!("Revert failed: {err:#}"),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                } else if matches!(
+                                                    info.source_kind,
+                                                    InstallSourceKind::IsoPersistent
+                                                        | InstallSourceKind::Bundle
+                                                ) && ui
+                                                    .add_enabled(
+                                                        sb_assets_ready,
+                                                        success_button("Enable Secure Boot (Beta)"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    match deploy::enable_secure_boot_for_existing_install(info) {
+                                                        Ok(msg) => {
+                                                            self.set_toast(ToastKind::Success, msg);
+                                                            self.refresh_system();
+                                                        }
+                                                        Err(err) => {
+                                                            self.set_toast(
+                                                                ToastKind::Error,
+                                                                format!(
+                                                                    "Enable Secure Boot failed: {err:#}"
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
+                    }
+                });
+            });
+    }
+
     fn render_startup_guide_modal(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.show_startup_guide = false;

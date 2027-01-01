@@ -23,6 +23,8 @@ Double-click a distro's Desktop icon to perform a one-shot UEFI reboot directly 
 | ![WinLux Review and Pre-flight Checklist](assets/screenshots/review.png) | ![WinLux Two-Step Confirmed Uninstall](assets/screenshots/uninstall.png) |
 | **Alpine Converter (One-Time First-Boot Setup)** | **Converter Error & Quick Fixes Screen** |
 | ![WinLux Alpine Converter Boot Screen](assets/screenshots/converter-boot.png) | ![WinLux Alpine Converter Error Screen](assets/screenshots/converter-error.png) |
+| **UEFI Secure Boot (Beta) — GRUB + MokManager Entry** | **Secure Boot ON Verified Inside CachyOS (`mokutil`)** |
+| ![WinLux Secure Boot GRUB Menu](assets/screenshots/secure-boot-grub.png) | ![WinLux Secure Boot Verified](assets/screenshots/secure-boot-verified.png) |
 
 <details>
 <summary><strong>More Screenshots: Settings, System Health & Built-in FAQ</strong></summary>
@@ -40,7 +42,8 @@ Double-click a distro's Desktop icon to perform a one-shot UEFI reboot directly 
 - **Automated Account Setup, Desktop Auto-Login & SELinux Handling:** Set your Linux **Username**, **Password** (automatically scrubbed from `convert.json` immediately after first boot), **Hostname**, **Timezone**, **Keymap**, and **Auto-login** (SDDM, GDM/GDM3, LightDM) right inside WinLux. Automatically disables SELinux on unlabeled Fedora/Nobara loop images so they boot cleanly.
 - **Quick Live Test (`.iso`) Mode:** Want to test hardware compatibility before installing? Boot any official `.iso` directly in RAM as a temporary live session with zero conversion.
 - **Intuitive Live Converter Downloader & CDN-Direct Updater:** Real-time streaming progress bar with byte counter (`Downloaded / Total`), transfer speed (`MB/s`), smoothed **ETA**, 3-stage pipeline indicator, one-click **Cancel**, and a fast CDN-direct self-updater with no GitHub REST API rate limits.
-- **Startup Install Mode Guide & Quick Update Check:** Closeable welcome box on launch clearly contrasting **Persistent Install from `.iso`** vs. **Quick Live Test (`.iso`)**, plus an always-visible **`Check for updates`** button beside the version tag at the bottom-left.
+- **UEFI Secure Boot Support (Beta):** Keep Windows 11 Secure Boot **ON**! Uses **Microsoft dual-signed Shim 16.1** (2011 + 2023 UEFI CA) + SBAT-compliant signed GRUB 2.14 + FAT32 ESP kernel staging + per-PC RSA-2048 MOK kernel signing (`sbsign` + automatic re-signing on future kernel updates in `winlux-sync-boot`). Includes a dedicated **Secure Boot** sidebar tab with one-click upgrade **and** one-click revert to standard boot for existing installations — **no reinstall required**.
+- **What's New Startup Overview & Install Mode Guide:** On launch, a concise **What's New** popup highlights recent user-facing updates before the **Choosing an Install Mode** guide, plus an always-visible **`Check for updates`** button beside the version tag at the bottom-left.
 - **Universal NTFS+ISO9660 GRUB Auto-Loader:** Ships & caches a standalone `winlux-grubx64.efi` with `ntfs`, `iso9660`, `ext2`, `btrfs`, `loopback`, and `${cmdpath}/grub.cfg` built in. Stage-1 converter files live on NTFS (not on the Windows ESP), so even small 100 MiB EFI partitions never run out of space.
 - **Storage Size Slider with Safety Bounds:** Choose your exact storage size with clear **Min needed**, **Recommended**, and **Max safe** badges (always keeping 4 GiB free headroom on Windows) and quick-select presets (`Min`, `Rec`, `64 GiB`, `128 GiB`).
 - **Hardened Windows OS Wipe Protection:** Both UI lockouts and backend pre-wipe verification inspect every partition on a target physical disk and permanently refuse to wipe any disk containing Windows (`\Windows\System32\ntoskrnl.exe`), the active OS drive, an EFI system partition, a boot partition, or a recovery partition.
@@ -63,7 +66,7 @@ Double-click a distro's Desktop icon to perform a one-shot UEFI reboot directly 
 3. **Disable Windows Fast Startup:**
    - Open WinLux → **Settings & Tools** → **Disable Fast Startup (`powercfg /h off`)**, **or** disable it in **Control Panel → Power Options → Choose what the power buttons do**.
    - *Why?* Fast Startup leaves your Windows NTFS drive in a hibernated state that Linux refuses to mount read-write cleanly.
-4. **Turn Secure Boot OFF in your PC's UEFI/BIOS** *(required for stock `.iso` images and unsigned GRUB loaders)*.
+4. **UEFI Secure Boot (Optional — Beta):** You can now keep **Secure Boot ON** for Persistent ISO installs by enabling **UEFI Secure Boot (Beta)** in Step 2 (or upgrading an existing install in the **Secure Boot** sidebar tab). For Quick Live Test (`.iso`) or standard unsigned boot, turn Secure Boot OFF in UEFI/BIOS.
 5. **Check BitLocker:** Make sure the drive hosting the Linux image is **decrypted / BitLocker disabled**.
 
 ### Step 1 — Open WinLux & Choose a Distro + Official `.iso`
@@ -105,6 +108,42 @@ Double-click a distro's Desktop icon to perform a one-shot UEFI reboot directly 
 
 ---
 
+## UEFI Secure Boot (Beta) — How It Works & Fallbacks
+
+WinLux supports booting persistent Linux installs with **UEFI Secure Boot ON** (no BIOS changes required for Windows 11 / Valorant / anti-cheat users), while keeping the existing **Secure Boot OFF** path 100% intact.
+
+### Under the Hood (Trust Chain)
+
+1. **Microsoft Dual-Signed Shim 16.1 (`shimx64.efi`):** Trusted out of the box by both legacy (2011) and modern (2023) Microsoft UEFI CAs in your PC's Secure Boot `db`. Shim 16.1 also hooks UEFI `LoadImage`/`StartImage` so GRUB 2.14 can verify `MokList`-signed kernels natively.
+2. **SBAT-Compliant Signed GRUB (`winlux-grubx64.efi`):** Signed with WinLux's RSA-2048 MOK key (`winlux-mok.cer`) and embedded with `.sbat` metadata. Under GRUB 2.14 Secure Boot Lockdown, NTFS is disallowed inside GRUB, so WinLux stages the signed kernel & initramfs (~63 MiB Stage 1, reclaimed before Stage 2) on your FAT32 EFI System Partition.
+3. **Per-PC Kernel Signing (`/etc/winlux-sb/`):**
+   - **Ubuntu / Linux Mint:** Kernels are already Canonical-signed — trusted automatically with **no second key enrollment**.
+   - **CachyOS / Arch / Fedora:** During Boot 1, WinLux generates a unique per-PC RSA-2048 MOK key (`mok.key` root-only `0600`), signs `vmlinuz`, stages `winlux-os-mok.cer` on the ESP, queues `mokutil --import`, and automatically re-signs future kernel updates inside `winlux-sync-boot`.
+
+### One-Time MokManager Steps
+
+| Boot | What You See | What To Do |
+| :---: | :--- | :--- |
+| **Boot 1** *(once per PC)* | Blue **MokManager** screen (`Verification failed: (0x1A) Security Violation` → `[OK]`) | Press **Enter** → **Enroll key from disk** → `\EFI\WinLux-<id>\winlux-mok.cer` → **Continue** → **Yes** → **Reboot**. *(Reused for all future WinLux installs on this PC.)* |
+| **Boot 2** *(CachyOS / Arch / Fedora only)* | Blue **MokManager** (`Enroll MOK`) | Select **Enroll MOK** → **Continue** → **Yes** → password **`winlux`** → **Reboot**. *(Missed the 10-second timer? GRUB automatically falls back to **`Enroll Secure Boot Key (MokManager)`**!)* |
+
+![MokManager Key Selection](assets/screenshots/secure-boot-mokmanager.png)
+
+### Upgrading an Existing Install (No Reinstall Needed)
+
+1. Open WinLux → **Secure Boot (Beta)** sidebar tab → click **Download / Update Converter** if prompted.
+2. Click **Enable Secure Boot (Beta)** on your existing distro card.
+3. For **CachyOS / Arch / Fedora**, boot Linux once and run the one-line helper script WinLux prints (`sudo bash /mnt/host/.../enable-secure-boot-kernel.sh`) to sign your existing kernel. *(Ubuntu / Mint skips this step.)*
+4. Enable **Secure Boot** in your UEFI/BIOS and enroll `winlux-mok.cer` (and `winlux-os-mok.cer` if applicable) once in MokManager.
+
+### Safety & Failure Fallbacks (Windows Always Protected)
+
+- **Windows always stays your default OS:** WinLux uses one-shot `bootsequence` and `/addlast` display order. If anything fails on any distro, simply **restart or power-cycle your PC** to boot straight back into Windows.
+- **Always-available GRUB exits:** Both **`Enroll Secure Boot Key (MokManager)`** and **`Return to Windows Boot Manager`** (Microsoft-signed, works with Secure Boot ON or OFF) are built directly into the GRUB menu.
+- **One-click reversible:** In the **Secure Boot (Beta)** tab, click **`Revert to Standard (SB OFF)`** anytime to restore `\EFI\WinLux-<id>\grubx64.efi` and reclaim ESP space without touching your Linux data.
+
+---
+
 ## Troubleshooting — Possible Errors & Fixes
 
 | Symptom / Error | Likely Cause | Fix |
@@ -115,7 +154,7 @@ Double-click a distro's Desktop icon to perform a one-shot UEFI reboot directly 
 | **`No space left on device`** | Target `.img` too small for extracted rootfs (esp. Fedora/Nobara/CachyOS gaming stacks). | Increase **Storage Size** in WinLux Step 2 (recommended: **32–40+ GiB**). |
 | **Black screen / hang after GPU update** | Live driver replacement while old NVIDIA kernel module is loaded, or missing firmware. | Now solved for CachyOS via the `systemd.offline-updates` restart flow; on other distros avoid killing the display manager during driver upgrades. |
 | **Clock wrong switching Windows ↔ Linux** | Windows RTC mode (`RealTimeIsUniversal`) mismatch. | Now auto-detected when Linux uses the detected Windows timezone. |
-| **Secure Boot blocks `grubx64.efi`** | Unsigned WinLux bootloader rejected by UEFI firmware. | Enter UEFI/BIOS and set **Secure Boot → Disabled**. |
+| **Secure Boot blocks `grubx64.efi`** | Secure Boot is ON for a standard (SB OFF) install, or WinLux MOK not enrolled yet. | Enable **UEFI Secure Boot (Beta)** in Step 2 or the **Secure Boot** sidebar tab (and enroll `winlux-mok.cer` once in MokManager), **or** turn Secure Boot OFF in UEFI/BIOS. |
 | **`mkinitcpio -P` fails on Arch / CachyOS** | Dangling live-ISO `*.preset` pointing to stripped `archiso.conf`. | Fixed automatically for all new Arch/CachyOS installs. On older installs, remove the stale preset referencing `archiso.conf` and run `sudo mkinitcpio -P`. |
 | **Converter download returns 404 or fails** | Transient GitHub release replacement or network hiccup. | WinLux automatically retries transient 404/5xx/timeouts; click **Update Converter** again or check firewall access to `github.com` and `release-assets.githubusercontent.com`. |
 | **Desktop icon missing or broken** | OneDrive moved Desktop or shortcut deleted | Open WinLux → **Installed Distros** → click **Desktop Icon** to recreate it. |
