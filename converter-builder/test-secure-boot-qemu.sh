@@ -149,6 +149,8 @@ sync
 umount "$WORK/mnt_ntfs"
 
 # Stage Microsoft-signed shimx64.efi as BOOTX64.EFI -> loads grubx64.efi in same dir!
+# Under GRUB 2.14 Secure Boot Lockdown, NTFS is disallowed in GRUB, so Stage-1 converter
+# kernel + initramfs are staged on the FAT32 ESP and cleaned up automatically before Stage 2.
 mount "${LOOP_DISK}p1" "$WORK/mnt_esp"
 mkdir -p "$WORK/mnt_esp/EFI/BOOT" "$WORK/mnt_esp/EFI/WinLux-cachyos"
 cp -f "$CONV_DIR/shimx64.efi" "$WORK/mnt_esp/EFI/BOOT/BOOTX64.EFI"
@@ -160,19 +162,20 @@ cp -f "$CONV_DIR/shimx64.efi" "$WORK/mnt_esp/EFI/WinLux-cachyos/shimx64.efi"
 cp -f "$CONV_DIR/winlux-grubx64.efi" "$WORK/mnt_esp/EFI/WinLux-cachyos/grubx64.efi"
 cp -f "$CONV_DIR/mmx64.efi" "$WORK/mnt_esp/EFI/WinLux-cachyos/mmx64.efi"
 cp -f "$CONV_DIR/winlux-mok.cer" "$WORK/mnt_esp/EFI/WinLux-cachyos/winlux-mok.cer"
+cp -f "$CONV_DIR/vmlinuz-converter" "$WORK/mnt_esp/EFI/WinLux-cachyos/vmlinuz-converter"
+cp -f "$CONV_DIR/initramfs-converter.img" "$WORK/mnt_esp/EFI/WinLux-cachyos/initramfs-converter.img"
 
 cat > "$WORK/mnt_esp/EFI/BOOT/grub.cfg" <<GRUB1_EOF
 insmod part_gpt
 insmod fat
-insmod ntfs
 insmod all_video
 set timeout=1
 set default=0
 
 menuentry "WinLux Converter (Stage 1 - Secure Boot ON)" {
-  search --no-floppy --fs-uuid --set=host ${HOST_UUID}
-  linux "(\$host)/WinLux/CachyOS/converter/vmlinuz-converter" winlux_host_uuid=${HOST_UUID} winlux_convert=/WinLux/CachyOS/convert.json winlux_test_poweroff=1 console=ttyS0 rw
-  initrd "(\$host)/WinLux/CachyOS/converter/initramfs-converter.img"
+  search --no-floppy --file --set=esp /EFI/WinLux-cachyos/vmlinuz-converter
+  linux "(\$esp)/EFI/WinLux-cachyos/vmlinuz-converter" winlux_host_uuid=${HOST_UUID} winlux_convert=/WinLux/CachyOS/convert.json winlux_test_poweroff=1 console=ttyS0 rw
+  initrd "(\$esp)/EFI/WinLux-cachyos/initramfs-converter.img"
 }
 GRUB1_EOF
 cp -f "$WORK/mnt_esp/EFI/BOOT/grub.cfg" "$WORK/mnt_esp/EFI/WinLux-cachyos/grub.cfg"
@@ -234,10 +237,15 @@ mount -o ro "${LOOP_DISK}p2" "$WORK/mnt_ntfs"
 
 [[ -f "$WORK/mnt_esp/EFI/WinLux-cachyos/winlux-os-mok.cer" ]] \
   || { echo "ERROR: /EFI/WinLux-cachyos/winlux-os-mok.cer was not staged on ESP!" >&2; exit 1; }
+[[ ! -f "$WORK/mnt_esp/EFI/WinLux-cachyos/vmlinuz-converter" && ! -f "$WORK/mnt_esp/EFI/WinLux-cachyos/initramfs-converter.img" ]] \
+  || { echo "ERROR: Stage-1 converter files were not cleaned up from ESP!" >&2; exit 1; }
+[[ -f "$WORK/mnt_esp/EFI/WinLux-cachyos/vmlinuz" && -f "$WORK/mnt_esp/EFI/WinLux-cachyos/initramfs.img" ]] \
+  || { echo "ERROR: Stage-2 vmlinuz/initramfs.img were not staged on FAT32 ESP!" >&2; exit 1; }
 
 openssl x509 -inform DER -in "$WORK/mnt_esp/EFI/WinLux-cachyos/winlux-os-mok.cer" -out "$WORK/os-mok.pem"
+sbverify --cert "$WORK/os-mok.pem" "$WORK/mnt_esp/EFI/WinLux-cachyos/vmlinuz"
 sbverify --cert "$WORK/os-mok.pem" "$WORK/mnt_ntfs/WinLux/CachyOS/boot/vmlinuz"
-echo "  Stage-2 kernel verified against per-PC winlux-os-mok.cer!"
+echo "  Stage-2 kernel on ESP + NTFS verified against per-PC winlux-os-mok.cer!"
 
 umount "$WORK/mnt_ntfs"
 umount "$WORK/mnt_esp"

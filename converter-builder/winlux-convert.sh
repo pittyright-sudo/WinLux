@@ -1268,6 +1268,7 @@ cat > /mnt/target/usr/local/sbin/winlux-sync-boot <<SYNC_EOF
 # Copies the newest installed kernel and its own initramfs to the WinLux folder GRUB boots from.
 #   --find ROOT   only print the two files it would pick below ROOT
 HOST_BOOT="/mnt/host${INSTALL_REL}/boot"
+EFI_DIR_NAME="${EFI_DIR}"
 SYNC_EOF
 cat >> /mnt/target/usr/local/sbin/winlux-sync-boot <<'SYNC_EOF'
 
@@ -1316,6 +1317,47 @@ if cp -fL "$kernel" "$HOST_BOOT/vmlinuz.new" && cp -fL "$initrd" "$HOST_BOOT/ini
   sync
   mv -f "$HOST_BOOT/vmlinuz.new" "$HOST_BOOT/vmlinuz"
   mv -f "$HOST_BOOT/initramfs.img.new" "$HOST_BOOT/initramfs.img"
+  # Under UEFI Secure Boot (GRUB 2.14 Lockdown), GRUB boots vmlinuz & initramfs.img from the
+  # FAT32 ESP rather than NTFS. Keep /EFI/${EFI_DIR_NAME}/vmlinuz & initramfs.img in sync too.
+  if [ -n "${EFI_DIR_NAME:-}" ]; then
+    _sync_esp_dir() {
+      _dir="$1"
+      [ -f "$_dir/vmlinuz" ] || [ -f /etc/winlux-sb/mok.key ] || return 1
+      if cp -f "$HOST_BOOT/vmlinuz" "$_dir/vmlinuz.new" && cp -f "$HOST_BOOT/initramfs.img" "$_dir/initramfs.img.new"; then
+        sync
+        mv -f "$_dir/vmlinuz.new" "$_dir/vmlinuz"
+        mv -f "$_dir/initramfs.img.new" "$_dir/initramfs.img"
+        sync
+        return 0
+      else
+        rm -f "$_dir/vmlinuz.new" "$_dir/initramfs.img.new"
+        echo "winlux-sync-boot: ESP copy failed (ESP may be full), kept previous ESP boot files" >&2
+        return 1
+      fi
+    }
+    _synced_esp="0"
+    for _mp in /boot/efi /efi /boot; do
+      if [ -f "${_mp}/EFI/${EFI_DIR_NAME}/grub.cfg" ]; then
+        _sync_esp_dir "${_mp}/EFI/${EFI_DIR_NAME}" && _synced_esp="1"
+        break
+      fi
+    done
+    if [ "$_synced_esp" = "0" ] && command -v blkid >/dev/null 2>&1; then
+      _tmp_esp="/run/winlux-sync-esp"
+      mkdir -p "$_tmp_esp"
+      for _part in $(blkid -t TYPE=vfat -o device 2>/dev/null); do
+        if mount -t vfat -o rw "$_part" "$_tmp_esp" 2>/dev/null; then
+          if [ -f "${_tmp_esp}/EFI/${EFI_DIR_NAME}/grub.cfg" ]; then
+            _sync_esp_dir "${_tmp_esp}/EFI/${EFI_DIR_NAME}" && _synced_esp="1"
+            umount "$_tmp_esp" 2>/dev/null || true
+            break
+          fi
+          umount "$_tmp_esp" 2>/dev/null || true
+        fi
+      done
+      rmdir "$_tmp_esp" 2>/dev/null || true
+    fi
+  fi
 else
   rm -f "$HOST_BOOT/vmlinuz.new" "$HOST_BOOT/initramfs.img.new"
   echo "winlux-sync-boot: copy failed, kept the previous boot files" >&2
@@ -1431,7 +1473,32 @@ ROOTFLAGS_OPT="rootflags=noatime,nodiscard,nodelalloc"
 [ "$ROOT_FS" = "btrfs" ] && ROOTFLAGS_OPT="rootflags=noatime,nodiscard,compress=zstd:1"
 LOOP_ARG="$(printf '%s' "$LOOP_REL" | sed 's/ /%20/g')"
 
-STAGE2_CFG="$(cat <<GRUB_EOF
+if [ "$SECURE_BOOT" = "true" ]; then
+  # Under UEFI Secure Boot, GRUB 2.14 Lockdown forbids reading NTFS directly, so Stage-2
+  # boots the signed kernel & initramfs from the FAT32 ESP (/EFI/${EFI_DIR}/).
+  STAGE2_CFG="$(cat <<GRUB_EOF
+insmod part_gpt
+insmod part_msdos
+insmod fat
+insmod all_video
+set gfxpayload=keep
+set timeout=3
+set default=0
+
+menuentry "WinLux - ${DISTRO_NAME} (Persistent - Secure Boot)" {
+  search --no-floppy --file --set=esp "/EFI/${EFI_DIR}/vmlinuz"
+  linux "(\$esp)/EFI/${EFI_DIR}/vmlinuz" root=UUID=${ROOT_UUID} ${ROOTFLAGS_OPT} winlux_host_uuid=${HOST_UUID} winlux_loop=${LOOP_ARG} winlux_root_fs=${ROOT_FS}${SELINUX_OPT}${EXTRA_CMDLINE} rw quiet
+  initrd "(\$esp)/EFI/${EFI_DIR}/initramfs.img"
+}
+
+menuentry "Return to Windows Boot Manager" {
+  search --no-floppy --file --set=win_esp /EFI/Microsoft/Boot/bootmgfw.efi
+  chainloader (\$win_esp)/EFI/Microsoft/Boot/bootmgfw.efi
+}
+GRUB_EOF
+)"
+else
+  STAGE2_CFG="$(cat <<GRUB_EOF
 insmod part_gpt
 insmod part_msdos
 insmod fat
@@ -1467,6 +1534,7 @@ menuentry "Return to Windows Boot Manager" {
 }
 GRUB_EOF
 )"
+fi
 
 # Search first for the exact ESP containing /EFI/${EFI_DIR}/grub.cfg (avoids accidentally hitting a USB drive)
 ESP_FOUND="0"
@@ -1475,6 +1543,18 @@ for pass in exact fallback; do
   for part in $(blkid -t TYPE=vfat -o device 2>/dev/null); do
     if mount -t vfat -o rw "$part" /mnt/esp 2>/dev/null; then
       if [ "$pass" = "exact" ] && [ -f "/mnt/esp/EFI/${EFI_DIR}/grub.cfg" ]; then
+        if [ "$SECURE_BOOT" = "true" ]; then
+          # Reclaim ~38 MiB from Stage-1 converter files on ESP before staging Stage-2 boot files
+          rm -f "/mnt/esp/EFI/${EFI_DIR}/vmlinuz-converter" \
+                "/mnt/esp/EFI/${EFI_DIR}/initramfs-converter.img" \
+                "/mnt/esp/EFI/BOOT/vmlinuz-converter" \
+                "/mnt/esp/EFI/BOOT/initramfs-converter.img" 2>/dev/null || true
+          cp -f "${INSTALL_DIR}/boot/vmlinuz" "/mnt/esp/EFI/${EFI_DIR}/vmlinuz" \
+            || { umount /mnt/esp 2>/dev/null || true; fail_and_halt "Not enough free space on EFI System Partition (${part}) to stage Secure Boot kernel."; }
+          cp -f "${INSTALL_DIR}/boot/initramfs.img" "/mnt/esp/EFI/${EFI_DIR}/initramfs.img" \
+            || { rm -f "/mnt/esp/EFI/${EFI_DIR}/vmlinuz"; umount /mnt/esp 2>/dev/null || true; fail_and_halt "Not enough free space on EFI System Partition (${part}) to stage Secure Boot initramfs."; }
+          log "  Secure Boot: staged /EFI/${EFI_DIR}/vmlinuz & initramfs.img on FAT32 ESP (${part})"
+        fi
         printf '%s\n' "$STAGE2_CFG" > "/mnt/esp/EFI/${EFI_DIR}/grub.cfg"
         log "  Updated /EFI/${EFI_DIR}/grub.cfg on ${part}"
         if [ -n "$OS_MOK_CER" ] && [ -f "$OS_MOK_CER" ]; then
