@@ -58,8 +58,8 @@ chroot "$WORK/root" /bin/sh -euo pipefail -c '
     btrfs-progs \
     ntfs-3g \
     squashfs-tools \
-    erofs-utils \
     fuse \
+    lz4-libs xz-libs zstd-libs zlib \
     rsync \
     dosfstools \
     jq \
@@ -68,10 +68,26 @@ chroot "$WORK/root" /bin/sh -euo pipefail -c '
     openssl \
     tar gzip xz zstd \
     bash
-  apk add --no-cache erofs-utils-fuse 2>/dev/null || true
+  # Build erofs-utils 1.8.5 with full LZMA + ZSTD + FUSE support (Fedora 42-45 LiveOS/squashfs.img
+  # uses EROFS with LZMA + fragments; Alpine stock erofs-utils omits LZMA/ZSTD and linux-lts has CONFIG_EROFS_FS=n)
+  apk add --no-cache --virtual .erofs-build \
+    build-base autoconf automake libtool pkgconf curl \
+    lz4-dev xz-dev zstd-dev zlib-dev util-linux-dev fuse-dev
+  mkdir -p /tmp/erofs-src
+  curl -fsSL https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git/snapshot/erofs-utils-1.8.5.tar.gz \
+    | tar -xz -C /tmp/erofs-src --strip-components=1
+  (
+    cd /tmp/erofs-src
+    ./autogen.sh
+    ./configure --prefix=/usr --enable-lzma --with-libzstd --enable-fuse --disable-selinux
+    make -j"$(nproc)"
+    make install
+  )
+  rm -rf /tmp/erofs-src
+  apk del .erofs-build
   apk add --no-cache sbsigntool mokutil 2>/dev/null || apk add --no-cache sbsigntool 2>/dev/null || true
   echo "EROFS & Secure Boot tool check:"
-  find /lib/modules -name "*erofs*" 2>/dev/null || true
+  fsck.erofs -V || true
   command -v erofsfuse fsck.erofs openssl sbsign sbverify mokutil || true
 '
 
