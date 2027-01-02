@@ -2655,6 +2655,103 @@ pub fn start_rescue_home_backup(info: &InstalledDistro) -> Result<String> {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct HomeBackupEntry {
+    pub filename: String,
+    pub full_path: String,
+    #[allow(dead_code)]
+    pub drive_letter: String,
+    pub size_bytes: u64,
+    pub modified_unix: u64,
+}
+
+/// Scans one or more `WinLux-Backups` directories for `.tar.zst` home archives, newest first.
+pub fn scan_home_backups_in_dirs(dirs: &[(String, PathBuf)]) -> Vec<HomeBackupEntry> {
+    let mut out = Vec::new();
+    for (drive_letter, dir) in dirs {
+        let Ok(rd) = fs::read_dir(dir) else { continue };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if !fname.to_ascii_lowercase().ends_with(".tar.zst") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            let modified_unix = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            out.push(HomeBackupEntry {
+                filename: fname,
+                full_path: path.to_string_lossy().to_string(),
+                drive_letter: drive_letter.clone(),
+                size_bytes: meta.len(),
+                modified_unix,
+            });
+        }
+    }
+    out.sort_by(|a, b| b.modified_unix.cmp(&a.modified_unix).then_with(|| a.filename.cmp(&b.filename)));
+    out
+}
+
+/// Scans `<drive>:\WinLux-Backups` across all detected Windows volumes for `.tar.zst` home backups.
+pub fn scan_all_home_backups(volumes: &[crate::sysprobe::VolumeInfo]) -> Vec<HomeBackupEntry> {
+    let mut dirs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for v in volumes {
+        let dl = v.letter.trim().trim_end_matches([':', '\\', '/']).to_ascii_uppercase();
+        if dl.is_empty() || !seen.insert(dl.clone()) {
+            continue;
+        }
+        dirs.push((format!("{dl}:"), PathBuf::from(format!("{dl}:\\WinLux-Backups"))));
+    }
+    scan_home_backups_in_dirs(&dirs)
+}
+
+/// Safely deletes a WinLux `.tar.zst` home backup archive.
+pub fn delete_home_backup(path: &str) -> Result<()> {
+    if !path.to_ascii_lowercase().ends_with(".tar.zst") {
+        bail!("Refusing to delete non-backup file: {path}");
+    }
+    let p = Path::new(path);
+    if !p.is_file() {
+        bail!("Backup file not found: {path}");
+    }
+    fs::remove_file(p).with_context(|| format!("delete backup {}", p.display()))?;
+    Ok(())
+}
+
+/// Opens the primary `WinLux-Backups` folder in Windows Explorer (creating it if needed).
+pub fn open_backups_folder(volumes: &[crate::sysprobe::VolumeInfo]) -> Result<String> {
+    let existing = scan_all_home_backups(volumes);
+    let target_dir = if let Some(first) = existing.first() {
+        Path::new(&first.full_path)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("C:\\WinLux-Backups"))
+    } else {
+        let dl = volumes
+            .iter()
+            .find(|v| v.is_system)
+            .or_else(|| volumes.first())
+            .map(|v| v.letter.trim().trim_end_matches([':', '\\', '/']).to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "C".to_string());
+        PathBuf::from(format!("{dl}:\\WinLux-Backups"))
+    };
+    fs::create_dir_all(&target_dir)?;
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer.exe").arg(&target_dir).spawn();
+    }
+    Ok(target_dir.to_string_lossy().to_string())
+}
+
 #[allow(dead_code)]
 fn _keep_io_import(_: io::Error) {}
 
@@ -2739,6 +2836,37 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(dir.join("winlux-meta.json")).unwrap())
                 .unwrap();
         assert_eq!(saved.size_gib, 33);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_and_delete_home_backups_works() {
+        let dir = std::env::temp_dir().join(format!(
+            "winlux_backups_scan_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bk1 = dir.join("cachyos-home-1.tar.zst");
+        let bk2 = dir.join("fedora-home-2.tar.zst");
+        let other = dir.join("notes.txt");
+        fs::write(&bk1, b"abc").unwrap();
+        fs::write(&bk2, b"abcdef").unwrap();
+        fs::write(&other, b"ignore").unwrap();
+
+        let found = scan_home_backups_in_dirs(&[("D:".to_string(), dir.clone())]);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().any(|b| b.filename == "cachyos-home-1.tar.zst" && b.size_bytes == 3));
+        assert!(found.iter().any(|b| b.filename == "fedora-home-2.tar.zst" && b.size_bytes == 6));
+
+        // Safety check: refuses non-.tar.zst
+        assert!(delete_home_backup(&other.to_string_lossy()).is_err());
+        assert!(other.is_file());
+
+        // Deletes valid .tar.zst
+        delete_home_backup(&bk1.to_string_lossy()).unwrap();
+        assert!(!bk1.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

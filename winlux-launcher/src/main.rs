@@ -12,8 +12,9 @@ use bundle_dl::{
 };
 use catalog::{load_catalog, winlux_logo_png_bytes, DistroEntry};
 use deploy::{
-    deploy_distro, deploy_iso_distro, deploy_iso_persistent, grow_loop_image, launch_distro,
-    repair_desktop_shortcut, start_rescue_home_backup, uninstall_distro, DeployEvent,
+    delete_home_backup, deploy_distro, deploy_iso_distro, deploy_iso_persistent, grow_loop_image,
+    launch_distro, open_backups_folder, repair_desktop_shortcut, scan_all_home_backups,
+    start_rescue_home_backup, uninstall_distro, DeployEvent, HomeBackupEntry,
 };
 use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, IconData, Margin, Pos2, RichText, Stroke,
@@ -61,6 +62,7 @@ enum NavTab {
     Dashboard,
     Install,
     SecureBoot,
+    BackupRestore,
     Uninstall,
     Settings,
 }
@@ -125,6 +127,8 @@ struct WinLuxApp {
     grow_disk_idx: Option<usize>,
     grow_disk_add_gib: u64,
     backup_confirm_idx: Option<usize>,
+    home_backups: Vec<HomeBackupEntry>,
+    delete_backup_confirm: Option<String>,
     uninstall_confirm: Option<(usize, UninstallStage)>,
     update_rx: Option<Receiver<UpdateEvent>>,
     updating: bool,
@@ -206,6 +210,7 @@ impl WinLuxApp {
         let mut iso_info = IsoProbeInfo::default();
         iso_info.external_grub_efi = sysprobe::find_bundled_grub_efi();
 
+        let home_backups = scan_all_home_backups(&snapshot.volumes);
         let mut app = Self {
             tab: NavTab::Dashboard,
             step: WizardStep::SelectDistro,
@@ -239,6 +244,8 @@ impl WinLuxApp {
             grow_disk_idx: None,
             grow_disk_add_gib: 16,
             backup_confirm_idx: None,
+            home_backups,
+            delete_backup_confirm: None,
             uninstall_confirm: None,
             update_rx: None,
             updating: false,
@@ -294,6 +301,7 @@ impl WinLuxApp {
     fn refresh_system(&mut self) {
         let prev_drive = self.state.target_drive.clone();
         self.snapshot = probe_system();
+        self.home_backups = scan_all_home_backups(&self.snapshot.volumes);
         if let Some(v) = self
             .snapshot
             .volumes
@@ -774,10 +782,17 @@ impl WinLuxApp {
 
         // Navigation Items
         let installed_count = self.snapshot.installed.len();
+        let backups_count = self.home_backups.len();
         let nav_items: &[(NavTab, &str, Option<usize>, bool)] = &[
             (NavTab::Dashboard, "Installed Distros", Some(installed_count), false),
             (NavTab::Install, "Install Distro", None, false),
             (NavTab::SecureBoot, "Secure Boot", None, true),
+            (
+                NavTab::BackupRestore,
+                "Backup & Restore",
+                if backups_count > 0 { Some(backups_count) } else { None },
+                false,
+            ),
             (NavTab::Uninstall, "Uninstall", Some(installed_count), false),
             (NavTab::Settings, "Settings & Tools", None, false),
         ];
@@ -4561,6 +4576,7 @@ impl eframe::App for WinLuxApp {
                             });
                     }
                     NavTab::SecureBoot => self.render_secure_boot_section(ui),
+                    NavTab::BackupRestore => self.render_backup_restore_section(ui),
                     NavTab::Uninstall => self.render_uninstall_section(ui),
                     NavTab::Settings => self.render_settings(ui),
                 }
@@ -4695,6 +4711,362 @@ impl WinLuxApp {
                             }
                         });
                     });
+                });
+            });
+    }
+
+    fn render_backup_restore_section(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("Backup & Restore")
+                        .size(24.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                );
+                ui.label(
+                    RichText::new(
+                        "Back up your Linux /home data to your Windows drive (works even if Linux won't boot) and restore it into any new or reinstalled distro.",
+                    )
+                    .size(12.5)
+                    .color(COL_MUTED),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(ghost_button("Refresh")).clicked() {
+                    self.home_backups = scan_all_home_backups(&self.snapshot.volumes);
+                    self.set_toast(
+                        ToastKind::Info,
+                        format!("Found {} home backup(s).", self.home_backups.len()),
+                    );
+                }
+                if ui.add(ghost_button("Open Backups Folder")).clicked() {
+                    match open_backups_folder(&self.snapshot.volumes) {
+                        Ok(dir) => self.set_toast(ToastKind::Info, format!("Opened {dir}")),
+                        Err(e) => self.set_toast(ToastKind::Error, format!("Open folder failed: {e:#}")),
+                    }
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+        egui::ScrollArea::vertical()
+            .id_salt("backup_restore_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // Summary Banner
+                let total_bytes: u64 = self.home_backups.iter().map(|b| b.size_bytes).sum();
+                let banner_title = if self.home_backups.is_empty() {
+                    "No WinLux home backups found yet".to_string()
+                } else {
+                    format!(
+                        "{} saved home backup(s)  ({:.1} MiB total)",
+                        self.home_backups.len(),
+                        total_bytes as f64 / (1024.0 * 1024.0)
+                    )
+                };
+                alert_banner(
+                    ui,
+                    if self.home_backups.is_empty() { COL_PRIMARY } else { COL_SUCCESS },
+                    if self.home_backups.is_empty() { COL_ELEVATED } else { COL_SUCCESS_BG },
+                    &banner_title,
+                    "Backups live in <drive>:\\WinLux-Backups\\ outside your distro folder, so uninstalling a distro never deletes your personal data.",
+                );
+
+                ui.add_space(14.0);
+
+                // Section 1: Back Up an Installed Distro
+                surface_card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("1. Back Up an Installed Distro (Read-Only Rescue Mode)")
+                            .size(15.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.add_space(3.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Reboots once into WinLux Rescue mode, mounts your .img strictly read-only, archives /home (excluding caches & Trash) to WinLux-Backups\\, and reboots back to Windows. Already inside Linux? Run `sudo winlux-backup-home` with zero reboot.",
+                            )
+                            .size(11.5)
+                            .color(COL_DIM),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(10.0);
+
+                    let installed = self.snapshot.installed.clone();
+                    let loop_installs: Vec<(usize, crate::model::InstalledDistro)> = installed
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(_, d)| d.mode == InstallMode::LoopNtfs && d.loop_image_path.is_some())
+                        .collect();
+
+                    if loop_installs.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "No Loop-mode Linux installations detected yet. You can still restore any existing .tar.zst backup below.",
+                            )
+                            .size(12.0)
+                            .color(COL_MUTED),
+                        );
+                    } else {
+                        for (idx, info) in &loop_installs {
+                            egui::Frame::new()
+                                .fill(COL_ELEVATED)
+                                .stroke(Stroke::new(1.0_f32, COL_BORDER))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        if let Some(tex) = self.icons.get(&info.distro_id) {
+                                            ui.image((tex.id(), Vec2::splat(30.0)));
+                                            ui.add_space(6.0);
+                                        }
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(&info.distro_name)
+                                                    .size(13.5)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}  |  {} GiB ({})",
+                                                    info.install_dir, info.size_gib, info.root_fs
+                                                ))
+                                                .size(11.0)
+                                                .color(COL_MUTED),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if self.backup_confirm_idx == Some(*idx) {
+                                                    if ui.add(ghost_button("Cancel")).clicked() {
+                                                        self.backup_confirm_idx = None;
+                                                    }
+                                                    if ui
+                                                        .add(success_button("Confirm Reboot & Backup"))
+                                                        .clicked()
+                                                    {
+                                                        self.backup_confirm_idx = None;
+                                                        match start_rescue_home_backup(info) {
+                                                            Ok(msg) => {
+                                                                self.set_toast(ToastKind::Info, msg)
+                                                            }
+                                                            Err(e) => self.set_toast(
+                                                                ToastKind::Error,
+                                                                format!("Backup error: {e:#}"),
+                                                            ),
+                                                        }
+                                                    }
+                                                } else if ui
+                                                    .add(primary_button(
+                                                        "Backup /home Now",
+                                                        Vec2::new(140.0, 30.0),
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    self.backup_confirm_idx = Some(*idx);
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
+                    }
+                });
+
+                ui.add_space(14.0);
+
+                // Section 2: Saved Backups Library
+                surface_card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("2. Saved Backups Library & Restore")
+                                .size(15.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            #[cfg(windows)]
+                            if ui.add(ghost_button("Browse Other .tar.zst...")).clicked() {
+                                if let Some(file) = rfd::FileDialog::new()
+                                    .add_filter("WinLux Home Backup (*.tar.zst)", &["zst"])
+                                    .pick_file()
+                                {
+                                    let p = file.to_string_lossy().to_string();
+                                    self.state.restore_backup_path = p.clone();
+                                    self.state.source_kind = InstallSourceKind::IsoPersistent;
+                                    self.tab = NavTab::Install;
+                                    self.step = WizardStep::SelectDistro;
+                                    self.set_toast(
+                                        ToastKind::Success,
+                                        format!(
+                                            "Selected backup {p} — pick any distro & .iso to restore your /home!"
+                                        ),
+                                    );
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+
+                    let backups = self.home_backups.clone();
+                    if backups.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "No .tar.zst archives found in any drive's WinLux-Backups\\ folder yet. Create one above or click 'Browse Other .tar.zst...' to restore an external backup.",
+                            )
+                            .size(12.0)
+                            .color(COL_MUTED),
+                        );
+                    } else {
+                        let mut refresh_needed = false;
+                        for bk in &backups {
+                            let size_str = if bk.size_bytes >= 1024 * 1024 * 1024 {
+                                format!("{:.2} GiB", bk.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+                            } else if bk.size_bytes >= 1024 * 1024 {
+                                format!("{:.1} MiB", bk.size_bytes as f64 / (1024.0 * 1024.0))
+                            } else {
+                                format!("{:.1} KiB", bk.size_bytes as f64 / 1024.0)
+                            };
+                            let is_selected =
+                                self.state.restore_backup_path.trim() == bk.full_path;
+                            egui::Frame::new()
+                                .fill(COL_ELEVATED)
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if is_selected { COL_SUCCESS } else { COL_BORDER },
+                                ))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(&bk.filename)
+                                                        .size(13.0)
+                                                        .strong()
+                                                        .color(Color32::WHITE),
+                                                );
+                                                pill_badge(
+                                                    ui,
+                                                    &size_str,
+                                                    COL_PRIMARY,
+                                                    COL_SURFACE,
+                                                    false,
+                                                );
+                                                if is_selected {
+                                                    pill_badge(
+                                                        ui,
+                                                        "Selected for Install",
+                                                        COL_SUCCESS,
+                                                        COL_SUCCESS_BG,
+                                                        false,
+                                                    );
+                                                }
+                                            });
+                                            ui.label(
+                                                RichText::new(&bk.full_path)
+                                                    .size(11.0)
+                                                    .color(COL_DIM),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if self.delete_backup_confirm.as_deref()
+                                                    == Some(bk.full_path.as_str())
+                                                {
+                                                    if ui.add(ghost_button("Cancel")).clicked() {
+                                                        self.delete_backup_confirm = None;
+                                                    }
+                                                    if ui.add(danger_button("Confirm Delete")).clicked() {
+                                                        self.delete_backup_confirm = None;
+                                                        match delete_home_backup(&bk.full_path) {
+                                                            Ok(()) => {
+                                                                if is_selected {
+                                                                    self.state.restore_backup_path.clear();
+                                                                }
+                                                                self.set_toast(
+                                                                    ToastKind::Success,
+                                                                    format!("Deleted {}", bk.filename),
+                                                                );
+                                                                refresh_needed = true;
+                                                            }
+                                                            Err(e) => self.set_toast(
+                                                                ToastKind::Error,
+                                                                format!("Delete failed: {e:#}"),
+                                                            ),
+                                                        }
+                                                    }
+                                                } else {
+                                                    if ui.add(ghost_button("Delete")).clicked() {
+                                                        self.delete_backup_confirm =
+                                                            Some(bk.full_path.clone());
+                                                    }
+                                                    if ui
+                                                        .add(success_button("Use in New Install"))
+                                                        .clicked()
+                                                    {
+                                                        self.state.restore_backup_path =
+                                                            bk.full_path.clone();
+                                                        self.state.source_kind =
+                                                            InstallSourceKind::IsoPersistent;
+                                                        self.tab = NavTab::Install;
+                                                        self.step = WizardStep::SelectDistro;
+                                                        self.set_toast(
+                                                            ToastKind::Success,
+                                                            format!(
+                                                                "Backup '{}' queued for restore! Pick any distro & .iso to install.",
+                                                                bk.filename
+                                                            ),
+                                                        );
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
+                        if refresh_needed {
+                            self.home_backups = scan_all_home_backups(&self.snapshot.volumes);
+                        }
+                    }
+                });
+
+                ui.add_space(14.0);
+
+                // Section 3: Cross-Distro Safety Notes
+                surface_card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("3. How Cross-Distro Restore Stays Safe")
+                            .size(14.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.add_space(4.0);
+                    for tip in [
+                        "• Only /home/<user> data is archived and restored — system files (/etc, /usr, /boot) are never copied, so a corrupted OS can never corrupt a fresh install.",
+                        "• Switching distros (e.g. CachyOS -> Fedora)? Keep the default '~/WinLux-Restored/' mode in Step 2 so desktop themes/dotfiles never clash.",
+                        "• Reinstalling the same distro? Choose 'Directly into ~/' in Step 2 to bring back your full home folder in place.",
+                    ] {
+                        ui.add(
+                            egui::Label::new(RichText::new(tip).size(11.5).color(COL_MUTED)).wrap(),
+                        );
+                        ui.add_space(2.0);
+                    }
                 });
             });
     }
