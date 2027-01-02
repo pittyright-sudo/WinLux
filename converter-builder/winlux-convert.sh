@@ -405,12 +405,6 @@ if [ -f /mnt/iso/LiveOS/squashfs.img ]; then
   SFS_MOUNTED="0"
   if mount -o loop,ro /mnt/iso/LiveOS/squashfs.img /mnt/sfs 2>> "$LOG_FILE"; then
     SFS_MOUNTED="1"
-  elif command -v erofsfuse >/dev/null 2>&1; then
-    log "  Kernel erofs mount unavailable; mounting EROFS LiveOS/squashfs.img via erofsfuse..."
-    modprobe fuse 2>/dev/null || true
-    if erofsfuse /mnt/iso/LiveOS/squashfs.img /mnt/sfs >> "$LOG_FILE" 2>&1; then
-      SFS_MOUNTED="1"
-    fi
   fi
 
   if [ "$SFS_MOUNTED" = "1" ]; then
@@ -421,9 +415,30 @@ if [ -f /mnt/iso/LiveOS/squashfs.img ]; then
     else
       rsync -aHAX --info=progress2 /mnt/sfs/ /mnt/target/ || fail_and_halt "rsync from LiveOS/squashfs.img failed (check if allocated disk size is large enough)."
     fi
-    umount /mnt/sfs 2>/dev/null || fusermount -u /mnt/sfs 2>/dev/null || true
+    umount /mnt/sfs 2>/dev/null || true
     UNPACKED="1"
-  elif command -v fsck.erofs >/dev/null 2>&1; then
+  elif command -v fsck.erofs >/dev/null 2>&1 && ! (command -v dump.erofs >/dev/null 2>&1 && dump.erofs --ls --path=/LiveOS /mnt/iso/LiveOS/squashfs.img 2>/dev/null | grep -q 'rootfs\.img'); then
+    log "  Extracting Fedora 42+ EROFS rootfs directly via fsck.erofs (fast userspace mode)..."
+    fsck.erofs --extract=/mnt/target /mnt/iso/LiveOS/squashfs.img >> "$LOG_FILE" 2>&1 \
+      || fail_and_halt "fsck.erofs extraction of LiveOS/squashfs.img failed (check if allocated disk size is large enough)."
+    UNPACKED="1"
+  elif command -v erofsfuse >/dev/null 2>&1; then
+    log "  Kernel erofs mount unavailable; mounting EROFS LiveOS/squashfs.img via erofsfuse..."
+    modprobe fuse 2>/dev/null || true
+    if erofsfuse /mnt/iso/LiveOS/squashfs.img /mnt/sfs >> "$LOG_FILE" 2>&1; then
+      if [ -f /mnt/sfs/LiveOS/rootfs.img ]; then
+        mount -o loop,ro /mnt/sfs/LiveOS/rootfs.img /mnt/src || fail_and_halt "Mount LiveOS/rootfs.img failed."
+        rsync -aHAX --info=progress2 /mnt/src/ /mnt/target/ || fail_and_halt "rsync from LiveOS/rootfs.img failed (check if allocated disk size is large enough)."
+        umount /mnt/src 2>/dev/null || true
+      else
+        rsync -aHAX --info=progress2 /mnt/sfs/ /mnt/target/ || fail_and_halt "rsync from LiveOS/squashfs.img failed (check if allocated disk size is large enough)."
+      fi
+      umount /mnt/sfs 2>/dev/null || fusermount -u /mnt/sfs 2>/dev/null || true
+      UNPACKED="1"
+    fi
+  fi
+
+  if [ "$UNPACKED" = "0" ] && command -v fsck.erofs >/dev/null 2>&1; then
     log "  Mounting LiveOS/squashfs.img failed; extracting EROFS via fsck.erofs..."
     EROFS_TMP="/mnt/target/.winlux_erofs_tmp"
     rm -rf "$EROFS_TMP"
@@ -441,9 +456,8 @@ if [ -f /mnt/iso/LiveOS/squashfs.img ]; then
         || fail_and_halt "fsck.erofs extraction into /mnt/target failed."
     fi
     UNPACKED="1"
-  else
-    fail_and_halt "Mount LiveOS/squashfs.img failed (unknown filesystem or unsupported EROFS)."
   fi
+  [ "$UNPACKED" = "1" ] || fail_and_halt "Mount LiveOS/squashfs.img failed (unknown filesystem or unsupported EROFS)."
 fi
 
 # Case 2: Ubuntu 24.04+ layered casper squashfs (minimal -> minimal.standard -> minimal.standard.en)
@@ -737,6 +751,9 @@ elif [ -x /mnt/target/usr/bin/dracut ] || [ -x /mnt/target/sbin/dracut ]; then
   cat > /mnt/target/etc/dracut.conf.d/99-winlux.conf <<'DRACUT_EOF'
 add_dracutmodules+=" winlux-loop "
 add_drivers+=" ntfs3 fuse exfat vfat nls_utf8 loop ext4 btrfs nvme ahci vmd usb_storage uas sdhci_pci mmc_block virtio_blk virtio_pci virtio_scsi "
+compress="zstd -15 -T0"
+early_microcode="no"
+omit_dracutmodules+=" plymouth drm network network-legacy network-manager nvmf iscsi nfs fcoe cifs bluetooth resume lvm dmraid mdraid multipath crypt crypt-gpg crypt-loop fido2 pcsc pkcs11 tpm2-tss systemd-pcrextend systemd-cryptsetup qemu-net kernel-network-modules "
 DRACUT_EOF
   [ -n "$KVER" ] || fail_and_halt "dracut requires a kernel version in /lib/modules."
   # Always use --no-hostonly so dracut never strips hardware drivers based on Alpine's running kernel!
