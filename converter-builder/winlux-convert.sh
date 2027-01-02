@@ -751,9 +751,9 @@ elif [ -x /mnt/target/usr/bin/dracut ] || [ -x /mnt/target/sbin/dracut ]; then
   cat > /mnt/target/etc/dracut.conf.d/99-winlux.conf <<'DRACUT_EOF'
 add_dracutmodules+=" winlux-loop "
 add_drivers+=" ntfs3 fuse exfat vfat nls_utf8 loop ext4 btrfs nvme ahci vmd usb_storage uas sdhci_pci mmc_block virtio_blk virtio_pci virtio_scsi "
-compress="zstd -15 -T0"
+compress="zstd"
 early_microcode="no"
-omit_dracutmodules+=" plymouth drm network network-legacy network-manager nvmf iscsi nfs fcoe cifs bluetooth resume lvm dmraid mdraid multipath crypt crypt-gpg crypt-loop fido2 pcsc pkcs11 tpm2-tss systemd-pcrextend systemd-cryptsetup qemu-net kernel-network-modules "
+omit_dracutmodules+=" plymouth drm bluetooth iscsi nfs fcoe cifs resume "
 DRACUT_EOF
   [ -n "$KVER" ] || fail_and_halt "dracut requires a kernel version in /lib/modules."
   # Always use --no-hostonly so dracut never strips hardware drivers based on Alpine's running kernel!
