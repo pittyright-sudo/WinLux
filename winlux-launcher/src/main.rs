@@ -4655,20 +4655,20 @@ impl WinLuxApp {
 
                     let highlights = [
                         (
-                            "UEFI Secure Boot Support (Beta)",
-                            "Boot Linux with Secure Boot ON using Microsoft dual-signed Shim 16.1 (2011 + 2023 CA) + SBAT GRUB + per-PC kernel signing. Manage it anytime in the new Secure Boot sidebar tab — including one-click upgrade & revert for existing installs (no reinstall needed).",
+                            "Lossless Grow Disk Size (No Reinstall Needed)",
+                            "Expand any Loop-mode Linux disk image (+8/+16/+32/+64 GiB or custom) right from Installed Distros — Linux automatically resizes ext4/btrfs online on next boot.",
                         ),
                         (
-                            "External USB SSD Reliability Fix",
-                            "Automatic USB bridge UAS-to-BOT fallback prevents I/O errors on external NVMe/SATA USB enclosures (such as Realtek RTL9210) without touching Windows.",
+                            "Dedicated Backup & Restore Sidebar Tab",
+                            "Back up your Linux /home data to WinLux-Backups\\ in strictly read-only Rescue mode (works even if Linux won't boot!) and restore it into any new or cross-distro install.",
                         ),
                         (
-                            "Built-in Drive Health Check & Safe NTFS Protection",
-                            "Pre-install drive health check with one-click Repair Drive, plus zero force-mounting of dirty/hibernated NTFS volumes.",
+                            "Fedora 42–45 Workstation Support (Secure Boot OFF & ON)",
+                            "Added full EROFS LZMA+ZSTD+FUSE extraction and compact dracut initramfs for modern Fedora Workstation Live ISOs — verified live with both Secure Boot OFF and ON.",
                         ),
                         (
-                            "Smaller Converter & One-Click MokManager Recovery",
-                            "Trimmed converter fits even on standard 100 MiB Windows 11 ESPs, and GRUB now includes a one-click 'Enroll Secure Boot Key (MokManager)' fallback entry.",
+                            "UEFI Secure Boot (Beta) + Auto-Queue MOK",
+                            "Microsoft dual-signed Shim 16.1 + pre-queued MokManager enrollment (no folder browsing!) + one-click upgrade & revert in the Secure Boot sidebar tab.",
                         ),
                     ];
                     for (title, body) in highlights {
