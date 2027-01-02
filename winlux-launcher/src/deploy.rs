@@ -358,6 +358,31 @@ fn deploy_iso_persistent_inner(
         loop_path.display()
     )));
 
+    // 5b. Stage optional Home Backup archive (.tar.zst) next to convert.json
+    let raw_backup = state.restore_backup_path.trim();
+    if !raw_backup.is_empty() {
+        let src_bk = Path::new(raw_backup);
+        if !src_bk.is_file() {
+            bail!("Selected home backup not found: {}", src_bk.display());
+        }
+        let dst_bk = install_dir.join("restore-backup.tar.zst");
+        let _ = tx.send(DeployEvent::Progress {
+            frac: 0.76,
+            label: "Staging home backup archive for restore...".to_string(),
+        });
+        fs::copy(src_bk, &dst_bk).with_context(|| {
+            format!(
+                "copy home backup {} -> {}",
+                src_bk.display(),
+                dst_bk.display()
+            )
+        })?;
+        let _ = tx.send(DeployEvent::Log(format!(
+            "Staged home backup for restore: {}",
+            dst_bk.display()
+        )));
+    }
+
     // 6. Write convert.json (password is scrubbed automatically during first-boot conversion)
     let conv_cfg = state.to_convert_config();
     fs::write(
@@ -2492,6 +2517,142 @@ pub fn grow_loop_image(info: &InstalledDistro, add_gib: u64) -> Result<String> {
         "Expanded {} from {} GiB -> {} GiB! Linux will automatically resize {} on next boot (older installs: run `sudo bash /mnt/host/.../winlux-grow-fs.sh` once inside Linux).",
         info.distro_name, info.size_gib, new_size_gib, info.root_fs
     ))
+}
+
+/// Stages a one-shot Alpine Rescue Home Backup (read-only mount of `<distro>.img` ->
+/// `<drive>:\WinLux-Backups\<distro>-home-<ts>.tar.zst`) and schedules a one-shot reboot.
+/// Works even if the Linux OS inside `<distro>.img` is corrupted or unbootable.
+pub fn start_rescue_home_backup(info: &InstalledDistro) -> Result<String> {
+    if info.mode != InstallMode::LoopNtfs {
+        bail!("Rescue Home Backup is only available for Loop Image installs.");
+    }
+    let img_str = info
+        .loop_image_path
+        .as_deref()
+        .context("No loop disk image path recorded for this installation.")?;
+    if !Path::new(img_str).is_file() {
+        bail!("Loop disk image not found at {img_str}");
+    }
+    if !crate::bundle_dl::is_converter_cached() {
+        bail!("WinLux Converter is not cached yet. Download or Update Converter in Step 1 or Settings first.");
+    }
+    let loop_rel = crate::model::win_path_to_linux_rel(img_str)
+        .context("Could not resolve Linux-relative path for loop image.")?;
+    let install_dir = PathBuf::from(&info.install_dir);
+    let install_rel = crate::model::win_path_to_linux_rel(&info.install_dir)
+        .unwrap_or_else(|| format!("/WinLux/{}", info.distro_id));
+    let efi_dir_clean = info
+        .efi_dir
+        .trim_start_matches(['\\', '/'])
+        .trim_start_matches("EFI\\")
+        .trim_start_matches("EFI/");
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let out_rel = format!("/WinLux-Backups/{}-home-{ts}.tar.zst", info.distro_id);
+
+    #[cfg(windows)]
+    {
+        let drive = info.drive_letter.trim().trim_end_matches([':', '\\', '/']);
+        if !drive.is_empty() {
+            let _ = fs::create_dir_all(format!("{drive}:\\WinLux-Backups"));
+        }
+        let backup_json = serde_json::json!({
+            "version": 1,
+            "loop_rel_path": loop_rel,
+            "output_rel_path": out_rel,
+            "efi_dir": efi_dir_clean,
+            "root_fs": info.root_fs,
+            "exclude_caches": true
+        });
+        fs::write(
+            install_dir.join("backup.json"),
+            serde_json::to_string_pretty(&backup_json)?,
+        )?;
+
+        let conv_dir = crate::bundle_dl::converter_cache_dir();
+        let host_conv = install_dir.join("converter");
+        fs::create_dir_all(&host_conv)?;
+        fs::copy(
+            conv_dir.join("vmlinuz-converter"),
+            host_conv.join("vmlinuz-converter"),
+        )?;
+        fs::copy(
+            conv_dir.join("initramfs-converter.img"),
+            host_conv.join("initramfs-converter.img"),
+        )?;
+
+        let backup_rel_arg = crate::model::encode_cmdline_path(&format!(
+            "{}/backup.json",
+            install_rel.trim_end_matches('/')
+        ));
+        let conv_k_rel = format!("{}/converter/vmlinuz-converter", install_rel.trim_end_matches('/'));
+        let conv_i_rel = format!("{}/converter/initramfs-converter.img", install_rel.trim_end_matches('/'));
+
+        let esp_letter = pick_free_esp_letter()?;
+        run_cmd("mountvol", &[&esp_letter, "/s"]).with_context(|| {
+            format!("mount EFI System Partition at {esp_letter} (run WinLux as Administrator)")
+        })?;
+        let efi_dst = PathBuf::from(format!("{esp_letter}\\EFI\\{efi_dir_clean}"));
+        let res = (|| -> Result<()> {
+            let cur_cfg = efi_dst.join("grub.cfg");
+            let bak_cfg = efi_dst.join("grub.cfg.pre-backup");
+            if cur_cfg.is_file() && !bak_cfg.is_file() {
+                fs::copy(&cur_cfg, &bak_cfg)?;
+            }
+            let backup_grub = if info.secure_boot {
+                fs::copy(conv_dir.join("vmlinuz-converter"), efi_dst.join("vmlinuz-converter"))?;
+                fs::copy(conv_dir.join("initramfs-converter.img"), efi_dst.join("initramfs-converter.img"))?;
+                format!(
+                    "insmod part_gpt\ninsmod part_msdos\ninsmod fat\ninsmod all_video\n\
+                     set gfxpayload=keep\nset timeout=2\nset default=0\n\n\
+                     menuentry \"WinLux - Rescue Home Backup ({name})\" {{\n\
+                       search --no-floppy --file --set=esp \"/EFI/{efi}/vmlinuz-converter\"\n\
+                       linux \"($esp)/EFI/{efi}/vmlinuz-converter\" winlux_backup={barg} console=tty0 loglevel=4\n\
+                       initrd \"($esp)/EFI/{efi}/initramfs-converter.img\"\n\
+                     }}\n",
+                    name = info.distro_name,
+                    efi = efi_dir_clean,
+                    barg = backup_rel_arg
+                )
+            } else {
+                format!(
+                    "insmod part_gpt\ninsmod part_msdos\ninsmod fat\ninsmod exfat\ninsmod ntfs\ninsmod all_video\n\
+                     set gfxpayload=keep\nset timeout=2\nset default=0\n\n\
+                     menuentry \"WinLux - Rescue Home Backup ({name})\" {{\n\
+                       search --no-floppy --file --set=host \"{ck}\"\n\
+                       linux \"($host){ck}\" winlux_backup={barg} console=tty0 loglevel=4\n\
+                       initrd \"($host){ci}\"\n\
+                     }}\n",
+                    name = info.distro_name,
+                    ck = conv_k_rel,
+                    ci = conv_i_rel,
+                    barg = backup_rel_arg
+                )
+            };
+            fs::write(&cur_cfg, backup_grub)?;
+            Ok(())
+        })();
+        let _ = run_cmd("mountvol", &[&esp_letter, "/d"]);
+        res?;
+
+        let guid = info
+            .boot_guid
+            .as_deref()
+            .context("No UEFI boot GUID recorded for this installation.")?;
+        run_cmd("bcdedit", &["/set", "{fwbootmgr}", "bootsequence", guid])?;
+        run_cmd("shutdown", &["/r", "/t", "0"])?;
+        return Ok(format!(
+            "Rebooting into WinLux Rescue Home Backup -> {out_rel}..."
+        ));
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(format!(
+            "Preview mode: would archive /home from {loop_rel} to {out_rel} read-only."
+        ))
+    }
 }
 
 #[allow(dead_code)]

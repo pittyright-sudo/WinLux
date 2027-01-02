@@ -13,7 +13,7 @@ use bundle_dl::{
 use catalog::{load_catalog, winlux_logo_png_bytes, DistroEntry};
 use deploy::{
     deploy_distro, deploy_iso_distro, deploy_iso_persistent, grow_loop_image, launch_distro,
-    repair_desktop_shortcut, uninstall_distro, DeployEvent,
+    repair_desktop_shortcut, start_rescue_home_backup, uninstall_distro, DeployEvent,
 };
 use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, IconData, Margin, Pos2, RichText, Stroke,
@@ -124,6 +124,7 @@ struct WinLuxApp {
     confirm_launch_idx: Option<usize>,
     grow_disk_idx: Option<usize>,
     grow_disk_add_gib: u64,
+    backup_confirm_idx: Option<usize>,
     uninstall_confirm: Option<(usize, UninstallStage)>,
     update_rx: Option<Receiver<UpdateEvent>>,
     updating: bool,
@@ -237,6 +238,7 @@ impl WinLuxApp {
             confirm_launch_idx: None,
             grow_disk_idx: None,
             grow_disk_add_gib: 16,
+            backup_confirm_idx: None,
             uninstall_confirm: None,
             update_rx: None,
             updating: false,
@@ -1582,11 +1584,71 @@ impl WinLuxApp {
                                                 self.grow_disk_idx = Some(i);
                                                 self.grow_disk_add_gib = 16;
                                                 self.confirm_launch_idx = None;
+                                                self.backup_confirm_idx = None;
+                                            }
+                                        }
+                                        if ui.add(ghost_button("Backup Home")).clicked() {
+                                            if self.backup_confirm_idx == Some(i) {
+                                                self.backup_confirm_idx = None;
+                                            } else {
+                                                self.backup_confirm_idx = Some(i);
+                                                self.grow_disk_idx = None;
+                                                self.confirm_launch_idx = None;
                                             }
                                         }
                                     }
                                 }
                             });
+                            if self.backup_confirm_idx == Some(i) {
+                                ui.add_space(8.0);
+                                egui::Frame::new()
+                                    .fill(COL_ELEVATED)
+                                    .stroke(Stroke::new(1.0_f32, COL_BORDER))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Rescue Home Backup — {} (Read-Only)",
+                                                info.distro_name
+                                            ))
+                                            .size(12.5)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                        );
+                                        ui.add_space(3.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    "Reboots once into WinLux Rescue mode, mounts your Linux image strictly read-only, archives /home (excluding caches) to WinLux-Backups\\<distro>-home-*.tar.zst on your Windows drive, and reboots back to Windows. Works even if Linux will not boot.",
+                                                )
+                                                .size(11.0)
+                                                .color(COL_DIM),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add(success_button("Reboot & Backup /home"))
+                                                .clicked()
+                                            {
+                                                self.backup_confirm_idx = None;
+                                                match start_rescue_home_backup(info) {
+                                                    Ok(msg) => self.set_toast(ToastKind::Info, msg),
+                                                    Err(e) => self.set_toast(
+                                                        ToastKind::Error,
+                                                        format!("Backup error: {e:#}"),
+                                                    ),
+                                                }
+                                            }
+                                            if ui.add(ghost_button("Cancel")).clicked() {
+                                                self.backup_confirm_idx = None;
+                                            }
+                                        });
+                                    });
+                            }
                             if self.grow_disk_idx == Some(i) {
                                 ui.add_space(8.0);
                                 egui::Frame::new()
@@ -3466,6 +3528,69 @@ impl WinLuxApp {
                 }
             }
         });
+
+        if self.state.source_kind == InstallSourceKind::IsoPersistent {
+            ui.add_space(12.0);
+            surface_card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Restore Home Backup (Optional)")
+                        .size(14.5)
+                        .strong()
+                        .color(Color32::WHITE),
+                );
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Restore a WinLux .tar.zst home backup into this fresh install (works even across different distros; never touches system files).",
+                        )
+                        .size(11.5)
+                        .color(COL_DIM),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 200.0).max(180.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.state.restore_backup_path)
+                            .desired_width(w)
+                            .hint_text("D:\\WinLux-Backups\\cachyos-home-20270102.tar.zst"),
+                    );
+                    #[cfg(windows)]
+                    if ui.add(ghost_button("Browse...")).clicked() {
+                        if let Some(file) = rfd::FileDialog::new()
+                            .add_filter("WinLux Home Backup (*.tar.zst)", &["zst"])
+                            .pick_file()
+                        {
+                            self.state.restore_backup_path = file.to_string_lossy().to_string();
+                        }
+                    }
+                    if !self.state.restore_backup_path.is_empty()
+                        && ui.add(ghost_button("Clear")).clicked()
+                    {
+                        self.state.restore_backup_path.clear();
+                    }
+                });
+                if !self.state.restore_backup_path.trim().is_empty() {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Restore into:").size(12.0).color(COL_MUTED));
+                        ui.radio_value(
+                            &mut self.state.restore_backup_direct,
+                            false,
+                            "~/WinLux-Restored/ (Recommended when switching distros)",
+                        );
+                        ui.radio_value(
+                            &mut self.state.restore_backup_direct,
+                            true,
+                            "Directly into ~/ (Same distro reinstall)",
+                        );
+                    });
+                }
+            });
+        }
     }
 
     fn render_step_review(&mut self, ui: &mut egui::Ui) {

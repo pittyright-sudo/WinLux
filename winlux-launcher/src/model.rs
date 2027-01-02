@@ -341,6 +341,8 @@ pub struct WinLuxState {
     pub post_install_auto_run: bool,
     pub cachyos_first_boot_setup: bool,
     pub cachyos_install_gaming: bool,
+    pub restore_backup_path: String,
+    pub restore_backup_direct: bool,
     pub mode: InstallMode,
     pub target_drive: String,
     pub install_folder: String,
@@ -381,6 +383,8 @@ impl WinLuxState {
             post_install_auto_run: true,
             cachyos_first_boot_setup: true,
             cachyos_install_gaming: false,
+            restore_backup_path: String::new(),
+            restore_backup_direct: false,
             mode: InstallMode::LoopNtfs,
             target_drive: "C".to_string(),
             install_folder: format!("C:\\WinLux\\{safe_id}"),
@@ -666,6 +670,19 @@ impl WinLuxState {
                 })
             }
         };
+        let restore_backup_rel_path = if self.restore_backup_path.trim().is_empty() {
+            None
+        } else {
+            Some(format!(
+                "{}/restore-backup.tar.zst",
+                self.install_dir_linux_rel_path().trim_end_matches('/')
+            ))
+        };
+        let restore_mode = if self.restore_backup_direct {
+            "direct".to_string()
+        } else {
+            "subfolder".to_string()
+        };
         ConvertConfig {
             version: 1,
             distro_id: self.distro_id.clone(),
@@ -682,6 +699,8 @@ impl WinLuxState {
             cachyos_install_gaming: self.cachyos_first_boot_setup
                 && self.cachyos_install_gaming
                 && self.distro_id == "cachyos",
+            restore_backup_rel_path,
+            restore_mode,
             linux: LinuxSection {
                 username: self.username.trim().to_string(),
                 password: self.password.clone(),
@@ -713,6 +732,10 @@ pub struct ConvertConfig {
     pub cachyos_first_boot_setup: bool,
     #[serde(default)]
     pub cachyos_install_gaming: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_backup_rel_path: Option<String>,
+    #[serde(default)]
+    pub restore_mode: String,
     pub linux: LinuxSection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_install: Option<PostInstallSection>,

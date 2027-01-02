@@ -31,10 +31,12 @@ TEST_POWEROFF="0"
 LOOP_DEV=""
 HOST_UUID=""
 CONVERT_REL=""
+BACKUP_REL=""
 for arg in $(cat /proc/cmdline); do
   case "$arg" in
     winlux_host_uuid=*)     HOST_UUID="${arg#winlux_host_uuid=}" ;;
     winlux_convert=*)       CONVERT_REL="$(printf '%s' "${arg#winlux_convert=}" | sed 's/%20/ /g')" ;;
+    winlux_backup=*)        BACKUP_REL="$(printf '%s' "${arg#winlux_backup=}" | sed 's/%20/ /g')" ;;
     winlux_test_poweroff=1) TEST_POWEROFF="1" ;;
   esac
 done
@@ -247,7 +249,8 @@ fi
 # Give NVMe / USB block devices a moment to settle
 sleep 2
 
-[ -n "$CONVERT_REL" ] || fail_and_halt "Missing winlux_convert= kernel parameter."
+PROBE_REL="${BACKUP_REL:-$CONVERT_REL}"
+[ -n "$PROBE_REL" ] || fail_and_halt "Missing winlux_convert= or winlux_backup= kernel parameter."
 
 log_color "$C_GREEN" "[2/7] Locating Windows host partition (UUID=${HOST_UUID:-any})..."
 TARGET_NORM="$(printf '%s' "$HOST_UUID" | tr '[:upper:]' '[:lower:]' | tr -d '-')"
@@ -279,10 +282,10 @@ if [ -z "$HOST_DEV" ]; then
     modprobe uas 2>/dev/null || true
     sleep 2
   fi
-  log "  UUID not matched directly; scanning all partitions for ${CONVERT_REL}..."
+  log "  UUID not matched directly; scanning all partitions for ${PROBE_REL}..."
   for cand in $(blkid -o device 2>/dev/null); do
     if _mount_host "$cand" /mnt/host; then
-      if [ -f "/mnt/host${CONVERT_REL}" ]; then
+      if [ -f "/mnt/host${PROBE_REL}" ]; then
         HOST_DEV="$cand"
         break
       fi
@@ -291,10 +294,91 @@ if [ -z "$HOST_DEV" ]; then
   done
 fi
 
-[ -n "$HOST_DEV" ] || fail_and_halt "Could not cleanly mount any Windows partition containing ${CONVERT_REL}. WinLux never force-mounts dirty NTFS or deletes hiberfil.sys. Disable Fast Startup (powercfg /h off), fully shut down Windows, decrypt BitLocker if enabled, and run 'chkdsk <drive>: /f'."
+[ -n "$HOST_DEV" ] || fail_and_halt "Could not cleanly mount any Windows partition containing ${PROBE_REL}. WinLux never force-mounts dirty NTFS or deletes hiberfil.sys. Disable Fast Startup (powercfg /h off), fully shut down Windows, decrypt BitLocker if enabled, and run 'chkdsk <drive>: /f'."
 
 if ! grep -q " /mnt/host " /proc/mounts 2>/dev/null; then
   _mount_host "$HOST_DEV" /mnt/host || fail_and_halt "Refusing to force-mount ${HOST_DEV} read-write (dirty or hibernated NTFS). Boot Windows, disable Fast Startup (powercfg /h off), and run 'chkdsk <drive>: /f'."
+fi
+
+# === RESCUE BACKUP-ONLY MODE (read-only /home archive -> Windows drive) ===
+if [ -n "$BACKUP_REL" ]; then
+  BACKUP_JSON="/mnt/host${BACKUP_REL}"
+  [ -f "$BACKUP_JSON" ] || fail_and_halt "backup.json not found at ${BACKUP_JSON}."
+  BACKUP_DIR="$(dirname "$BACKUP_JSON")"
+  LOG_FILE="${BACKUP_DIR}/backup.log"
+  : > "$LOG_FILE" 2>/dev/null || true
+  log_color "$C_CYAN" "=== WinLux Rescue Home Backup (Read-Only Mode) ==="
+  B_LOOP_REL="$(jq -r '.loop_rel_path // empty' "$BACKUP_JSON")"
+  B_OUT_REL="$(jq -r '.output_rel_path // empty' "$BACKUP_JSON")"
+  B_EFI_DIR="$(jq -r '.efi_dir // empty' "$BACKUP_JSON")"
+  B_EXCL_CACHE="$(jq -r 'if has("exclude_caches") then .exclude_caches else true end' "$BACKUP_JSON")"
+  [ -n "$B_LOOP_REL" ] || fail_and_halt "backup.json missing loop_rel_path."
+  [ -n "$B_OUT_REL" ]  || fail_and_halt "backup.json missing output_rel_path."
+  B_LOOP_FILE="/mnt/host${B_LOOP_REL}"
+  B_OUT_FILE="/mnt/host${B_OUT_REL}"
+  [ -f "$B_LOOP_FILE" ] || fail_and_halt "Linux disk image not found at ${B_LOOP_FILE}."
+
+  log "  Source IMG : ${B_LOOP_FILE} (strictly read-only)"
+  log "  Output File: ${B_OUT_FILE}"
+  LOOP_DEV="$(losetup -f -r --show "$B_LOOP_FILE")"
+  [ -n "$LOOP_DEV" ] || fail_and_halt "losetup -r failed for ${B_LOOP_FILE}."
+  if ! mount -o ro,noload "$LOOP_DEV" /mnt/target 2>> "$LOG_FILE" \
+    && ! mount -o ro,norecovery "$LOOP_DEV" /mnt/target 2>> "$LOG_FILE" \
+    && ! mount -o ro "$LOOP_DEV" /mnt/target 2>> "$LOG_FILE"; then
+    fail_and_halt "Could not mount ${B_LOOP_FILE} read-only for backup."
+  fi
+  [ -d /mnt/target/home ] || fail_and_halt "No /home directory found inside ${B_LOOP_FILE}."
+
+  mkdir -p "$(dirname "$B_OUT_FILE")"
+  EXCL_ARGS=""
+  if [ "$B_EXCL_CACHE" = "true" ]; then
+    EXCL_ARGS="--exclude=.cache --exclude=*/.cache --exclude=*/.local/share/Trash --exclude=*.tmp"
+  fi
+  log_color "$C_GREEN" "  Archiving /home (zstd compressed)..."
+  # shellcheck disable=SC2086
+  tar -C /mnt/target/home $EXCL_ARGS -cf - . 2>> "$LOG_FILE" \
+    | zstd -T0 -3 -f -o "${B_OUT_FILE}.part" 2>> "$LOG_FILE" \
+    || fail_and_halt "Failed to archive /home into ${B_OUT_FILE}."
+  mv -f "${B_OUT_FILE}.part" "$B_OUT_FILE"
+  B_BYTES="$(stat -c%s "$B_OUT_FILE" 2>/dev/null || wc -c < "$B_OUT_FILE" || echo 0)"
+  log_color "$C_GREEN" "  Backup saved: ${B_OUT_FILE} (${B_BYTES} bytes)"
+
+  cat > "${BACKUP_DIR}/backup-done.json" <<BDONE_EOF
+{
+  "status": "ok",
+  "output_rel_path": "${B_OUT_REL}",
+  "bytes": ${B_BYTES}
+}
+BDONE_EOF
+
+  # Restore pre-backup Stage-2 grub.cfg on ESP so normal Linux boot resumes
+  if [ -n "$B_EFI_DIR" ]; then
+    for part in $(blkid -t TYPE=vfat -o device 2>/dev/null); do
+      if mount -t vfat -o rw "$part" /mnt/esp 2>/dev/null; then
+        if [ -f "/mnt/esp/EFI/${B_EFI_DIR}/grub.cfg.pre-backup" ]; then
+          mv -f "/mnt/esp/EFI/${B_EFI_DIR}/grub.cfg.pre-backup" "/mnt/esp/EFI/${B_EFI_DIR}/grub.cfg"
+          log "  Restored /EFI/${B_EFI_DIR}/grub.cfg on ${part}"
+        fi
+        if [ -f "/mnt/esp/EFI/BOOT/grub.cfg.pre-backup" ]; then
+          mv -f "/mnt/esp/EFI/BOOT/grub.cfg.pre-backup" "/mnt/esp/EFI/BOOT/grub.cfg"
+          log "  Restored /EFI/BOOT/grub.cfg on ${part}"
+        fi
+        sync
+        umount /mnt/esp 2>/dev/null || true
+      fi
+    done
+  fi
+
+  _cleanup_mounts
+  sync
+  umount /mnt/host 2>/dev/null || true
+  log_color "$C_GREEN" "=== Home Backup Complete! Rebooting... ==="
+  sleep 2
+  if [ "$TEST_POWEROFF" = "1" ]; then
+    poweroff -f
+  else
+    reboot -f
+  fi
 fi
 
 CONVERT_JSON="/mnt/host${CONVERT_REL}"
@@ -353,6 +437,8 @@ AUTOLOGIN="$(jq -r '.linux.autologin // true' "$CONVERT_JSON")"
 SECURE_BOOT="$(jq -r '.secure_boot // false' "$CONVERT_JSON")"
 CACHY_FIRST_BOOT="$(jq -r 'if has("cachyos_first_boot_setup") then .cachyos_first_boot_setup else true end' "$CONVERT_JSON")"
 CACHY_GAMING="$(jq -r '.cachyos_install_gaming // false' "$CONVERT_JSON")"
+RESTORE_REL="$(jq -r '.restore_backup_rel_path // empty' "$CONVERT_JSON")"
+RESTORE_MODE="$(jq -r '.restore_mode // "subfolder"' "$CONVERT_JSON")"
 
 [ -n "$ISO_REL" ] || fail_and_halt "convert.json missing iso_rel_path."
 [ -n "$LOOP_REL" ] || fail_and_halt "convert.json missing loop_rel_path."
@@ -874,6 +960,34 @@ WantedBy=multi-user.target
 SVC_EOF
     chroot /mnt/target systemctl enable winlux-postinstall.service 2>/dev/null || true
   fi
+fi
+
+# Optional Home Backup Restore (user data only; never touches /etc, /usr, or /boot)
+if [ -n "$RESTORE_REL" ] && [ -f "/mnt/host${RESTORE_REL}" ]; then
+  RESTORE_FILE="/mnt/host${RESTORE_REL}"
+  if [ "$RESTORE_MODE" = "direct" ]; then
+    RESTORE_DST="/mnt/target/home/${USERNAME}"
+  else
+    RESTORE_DST="/mnt/target/home/${USERNAME}/WinLux-Restored"
+  fi
+  log "  Restoring user home backup ${RESTORE_REL} -> ${RESTORE_DST} (mode=${RESTORE_MODE})..."
+  mkdir -p "$RESTORE_DST"
+  FIRST_ENTRY="$(zstd -dc "$RESTORE_FILE" 2>/dev/null | tar -tf - 2>/dev/null | awk 'NF && $0 != "." && $0 != "./" {print; exit}')"
+  STRIP_N="0"
+  case "$FIRST_ENTRY" in
+    ./*/*) STRIP_N="2" ;;
+    ./*)   STRIP_N="2" ;;
+    */*)   STRIP_N="1" ;;
+  esac
+  if [ "$STRIP_N" -gt 0 ]; then
+    zstd -dc "$RESTORE_FILE" 2>> "$LOG_FILE" | tar -C "$RESTORE_DST" --strip-components="$STRIP_N" -xf - 2>> "$LOG_FILE" \
+      || log "  WARNING: partial error while extracting home backup (check convert.log)."
+  else
+    zstd -dc "$RESTORE_FILE" 2>> "$LOG_FILE" | tar -C "$RESTORE_DST" -xf - 2>> "$LOG_FILE" \
+      || log "  WARNING: partial error while extracting home backup (check convert.log)."
+  fi
+  chroot /mnt/target chown -R "${USERNAME}:${USERNAME}" "/home/${USERNAME}" 2>> "$LOG_FILE" || true
+  log "  Home backup restore completed."
 fi
 
 # CachyOS: the live ISO lacks apps, updater, app store, GPU driver setup, and optional gaming tools
@@ -1495,6 +1609,27 @@ fi
 rm -f "\$PENDING" 2>/dev/null || true
 RESIZE_EOF
 chmod 755 /mnt/target/usr/local/sbin/winlux-auto-resize
+
+# Install in-Linux one-command Home Backup helper (saves to /mnt/host/WinLux-Backups/)
+cat > /mnt/target/usr/local/sbin/winlux-backup-home <<BHOME_EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ \$EUID -ne 0 ]]; then
+  echo "Run with sudo: sudo winlux-backup-home" >&2
+  exit 1
+fi
+OUT_DIR="/mnt/host/WinLux-Backups"
+mkdir -p "\$OUT_DIR"
+STAMP="\$(date +%Y%m%d-%H%M%S)"
+OUT_FILE="\${OUT_DIR}/${DISTRO_ID}-home-\${STAMP}.tar.zst"
+echo "Backing up /home to \${OUT_FILE} (excluding caches & Trash)..."
+tar -C /home --exclude=.cache --exclude='*/.cache' --exclude='*/.local/share/Trash' --exclude='*.tmp' -cf - . \\
+  | zstd -T0 -3 -f -o "\${OUT_FILE}.part"
+mv -f "\${OUT_FILE}.part" "\$OUT_FILE"
+ls -lh "\$OUT_FILE"
+echo "Done! Your backup is stored safely on Windows at WinLux-Backups/."
+BHOME_EOF
+chmod 755 /mnt/target/usr/local/sbin/winlux-backup-home
 
 if [ -d /mnt/target/etc/systemd/system ]; then
   cat > /mnt/target/etc/systemd/system/winlux-auto-resize.service <<'SVC_EOF'
