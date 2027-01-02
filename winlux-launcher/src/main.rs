@@ -12,7 +12,7 @@ use bundle_dl::{
 };
 use catalog::{load_catalog, winlux_logo_png_bytes, DistroEntry};
 use deploy::{
-    deploy_distro, deploy_iso_distro, deploy_iso_persistent, launch_distro,
+    deploy_distro, deploy_iso_distro, deploy_iso_persistent, grow_loop_image, launch_distro,
     repair_desktop_shortcut, uninstall_distro, DeployEvent,
 };
 use eframe::egui::{
@@ -122,6 +122,8 @@ struct WinLuxApp {
     logs: Vec<String>,
     toast: Option<ToastMsg>,
     confirm_launch_idx: Option<usize>,
+    grow_disk_idx: Option<usize>,
+    grow_disk_add_gib: u64,
     uninstall_confirm: Option<(usize, UninstallStage)>,
     update_rx: Option<Receiver<UpdateEvent>>,
     updating: bool,
@@ -233,6 +235,8 @@ impl WinLuxApp {
             logs: Vec::new(),
             toast: None,
             confirm_launch_idx: None,
+            grow_disk_idx: None,
+            grow_disk_add_gib: 16,
             uninstall_confirm: None,
             update_rx: None,
             updating: false,
@@ -1568,8 +1572,103 @@ impl WinLuxApp {
                                             ),
                                         }
                                     }
+                                    if info.mode == InstallMode::LoopNtfs
+                                        && info.loop_image_path.is_some()
+                                    {
+                                        if ui.add(ghost_button("Grow Disk")).clicked() {
+                                            if self.grow_disk_idx == Some(i) {
+                                                self.grow_disk_idx = None;
+                                            } else {
+                                                self.grow_disk_idx = Some(i);
+                                                self.grow_disk_add_gib = 16;
+                                                self.confirm_launch_idx = None;
+                                            }
+                                        }
+                                    }
                                 }
                             });
+                            if self.grow_disk_idx == Some(i) {
+                                ui.add_space(8.0);
+                                egui::Frame::new()
+                                    .fill(COL_ELEVATED)
+                                    .stroke(Stroke::new(1.0_f32, COL_BORDER))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Expand {} Disk Image (Grow-Only, Lossless)",
+                                                info.distro_name
+                                            ))
+                                            .size(12.5)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new("Add space:")
+                                                    .size(11.5)
+                                                    .color(COL_MUTED),
+                                            );
+                                            for inc in [8u64, 16, 32, 64] {
+                                                let selected = self.grow_disk_add_gib == inc;
+                                                let label = format!("+{inc} GiB");
+                                                let btn = if selected {
+                                                    success_button(&label)
+                                                } else {
+                                                    ghost_button(&label)
+                                                };
+                                                if ui.add(btn).clicked() {
+                                                    self.grow_disk_add_gib = inc;
+                                                }
+                                            }
+                                            ui.add(
+                                                egui::DragValue::new(&mut self.grow_disk_add_gib)
+                                                    .range(1..=512)
+                                                    .suffix(" GiB"),
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+                                        let target_gib =
+                                            info.size_gib.saturating_add(self.grow_disk_add_gib);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Current: {} GiB  ->  New: {} GiB ({}). Expands automatically on next Linux boot.",
+                                                info.size_gib, target_gib, info.root_fs
+                                            ))
+                                            .size(11.0)
+                                            .color(COL_DIM),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add(success_button(&format!(
+                                                    "Confirm Grow (+{} GiB)",
+                                                    self.grow_disk_add_gib
+                                                )))
+                                                .clicked()
+                                            {
+                                                let add = self.grow_disk_add_gib;
+                                                match grow_loop_image(info, add) {
+                                                    Ok(msg) => {
+                                                        self.grow_disk_idx = None;
+                                                        self.set_toast(ToastKind::Success, msg);
+                                                        self.refresh_system();
+                                                    }
+                                                    Err(e) => self.set_toast(
+                                                        ToastKind::Error,
+                                                        format!("Grow Disk error: {e:#}"),
+                                                    ),
+                                                }
+                                            }
+                                            if ui.add(ghost_button("Cancel")).clicked() {
+                                                self.grow_disk_idx = None;
+                                            }
+                                        });
+                                    });
+                            }
                         });
                         ui.add_space(10.0);
                     }

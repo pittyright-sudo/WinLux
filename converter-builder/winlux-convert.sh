@@ -1463,6 +1463,59 @@ if [ -d /mnt/target/etc/initramfs-tools ]; then
   ln -sf /usr/local/sbin/winlux-sync-boot /mnt/target/etc/initramfs/post-update.d/99-winlux-sync-boot
 fi
 
+# Install online auto-resize helper + systemd oneshot service so WinLux "Grow Disk" expands
+# ext4/btrfs root filesystems automatically on the next Linux boot with zero user commands.
+cat > /mnt/target/usr/local/sbin/winlux-auto-resize <<RESIZE_EOF
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT_DEV="\$(findmnt -n -o SOURCE / 2>/dev/null || true)"
+ROOT_FS="\$(findmnt -n -o FSTYPE / 2>/dev/null || true)"
+case "\$ROOT_DEV" in
+  /dev/loop*) ;;
+  *) exit 0 ;;
+esac
+PENDING="/mnt/host${INSTALL_REL}/winlux-resize-pending"
+if [ "\$ROOT_FS" = "ext4" ] && command -v resize2fs >/dev/null 2>&1 && command -v dumpe2fs >/dev/null 2>&1 && command -v blockdev >/dev/null 2>&1; then
+  DEV_BYTES="\$(blockdev --getsize64 "\$ROOT_DEV" 2>/dev/null || echo 0)"
+  BLK_COUNT="\$(dumpe2fs -h "\$ROOT_DEV" 2>/dev/null | awk -F: '/^Block count:/ {gsub(/[^0-9]/,"",\$2); print \$2; exit}')"
+  BLK_SIZE="\$(dumpe2fs -h "\$ROOT_DEV" 2>/dev/null | awk -F: '/^Block size:/ {gsub(/[^0-9]/,"",\$2); print \$2; exit}')"
+  if [ -n "\$BLK_COUNT" ] && [ -n "\$BLK_SIZE" ] && [ "\$DEV_BYTES" -gt 0 ]; then
+    FS_BYTES="\$(( BLK_COUNT * BLK_SIZE ))"
+    if [ "\$DEV_BYTES" -gt "\$(( FS_BYTES + 16777216 ))" ]; then
+      echo "winlux-auto-resize: growing ext4 \$ROOT_DEV (\$FS_BYTES -> \$DEV_BYTES bytes)..."
+      resize2fs "\$ROOT_DEV" || true
+    fi
+  fi
+elif [ "\$ROOT_FS" = "btrfs" ] && command -v btrfs >/dev/null 2>&1; then
+  if [ -f "\$PENDING" ]; then
+    echo "winlux-auto-resize: growing btrfs / to max..."
+    btrfs filesystem resize max / || true
+  fi
+fi
+rm -f "\$PENDING" 2>/dev/null || true
+RESIZE_EOF
+chmod 755 /mnt/target/usr/local/sbin/winlux-auto-resize
+
+if [ -d /mnt/target/etc/systemd/system ]; then
+  cat > /mnt/target/etc/systemd/system/winlux-auto-resize.service <<'SVC_EOF'
+[Unit]
+Description=WinLux Online Root Filesystem Auto-Resize
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/winlux-auto-resize
+RemainAfterExit=no
+
+[Install]
+WantedBy=multi-user.target
+SVC_EOF
+  mkdir -p /mnt/target/etc/systemd/system/multi-user.target.wants
+  ln -sf /etc/systemd/system/winlux-auto-resize.service /mnt/target/etc/systemd/system/multi-user.target.wants/winlux-auto-resize.service
+fi
+
 # Unmount target chroot & loop image cleanly before updating ESP
 _cleanup_mounts
 

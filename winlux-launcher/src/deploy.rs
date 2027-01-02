@@ -2405,6 +2405,95 @@ fn queue_mok_enrollment_windows(cert_path: &Path, password: &str) -> Result<()> 
     Ok(())
 }
 
+/// Expands a Loop-mode Linux disk image (`.img`) in place on Windows without touching existing data.
+/// Linux automatically grows the inner ext4/btrfs filesystem online on the next boot via
+/// `winlux-auto-resize.service` (and a fallback one-liner is staged for older installs).
+pub fn grow_loop_image(info: &InstalledDistro, add_gib: u64) -> Result<String> {
+    if info.mode != InstallMode::LoopNtfs {
+        bail!("Grow Disk is only available for Loop Image installs (Dedicated Drive already uses the full disk).");
+    }
+    if add_gib == 0 {
+        bail!("Select at least +1 GiB to expand the disk image.");
+    }
+    let img_str = info
+        .loop_image_path
+        .as_deref()
+        .context("No loop disk image path recorded for this installation.")?;
+    let img_path = PathBuf::from(img_str);
+    if !img_path.is_file() {
+        bail!("Loop disk image not found at {}", img_path.display());
+    }
+
+    let add_bytes = add_gib
+        .checked_mul(1024 * 1024 * 1024)
+        .context("Requested size overflow")?;
+    let current_bytes = fs::metadata(&img_path)
+        .with_context(|| format!("read metadata for {}", img_path.display()))?
+        .len();
+    let new_bytes = current_bytes
+        .checked_add(add_bytes)
+        .context("Expanded image size overflow")?;
+
+    #[cfg(windows)]
+    {
+        let drive_prefix = info.drive_letter.trim();
+        if !drive_prefix.is_empty() {
+            let headroom: u64 = 2 * 1024 * 1024 * 1024;
+            if let Some(free) = esp_free_bytes(drive_prefix) {
+                if free < add_bytes.saturating_add(headroom) {
+                    bail!(
+                        "Drive {} has {:.1} GiB free, but growing by +{} GiB requires at least {:.1} GiB free (including 2 GiB Windows headroom).",
+                        drive_prefix,
+                        free as f64 / (1024.0 * 1024.0 * 1024.0),
+                        add_gib,
+                        (add_bytes.saturating_add(headroom)) as f64 / (1024.0 * 1024.0 * 1024.0)
+                    );
+                }
+            }
+        }
+    }
+
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .open(&img_path)
+        .with_context(|| format!("open {} for expansion (close any app using it)", img_path.display()))?;
+    f.set_len(new_bytes)
+        .with_context(|| format!("expand {} to {} bytes", img_path.display(), new_bytes))?;
+    f.sync_all()?;
+
+    let new_size_gib = ((new_bytes + (1024 * 1024 * 1024) - 1) / (1024 * 1024 * 1024))
+        .max(info.size_gib.saturating_add(add_gib));
+
+    let install_dir = PathBuf::from(&info.install_dir);
+    let _ = fs::write(
+        install_dir.join("winlux-resize-pending"),
+        format!("new_size_gib={new_size_gib}\n"),
+    );
+
+    // Stage a 1-line helper for older pre-v0.17 installs without winlux-auto-resize.service
+    let grow_cmd = if info.root_fs.eq_ignore_ascii_case("btrfs") {
+        "btrfs filesystem resize max /"
+    } else {
+        "resize2fs \"$(findmnt -n -o SOURCE /)\""
+    };
+    let helper = format!(
+        "#!/usr/bin/env bash\nset -euo pipefail\n{grow_cmd}\necho 'Filesystem expanded to full disk image size!'\n"
+    );
+    let _ = fs::write(install_dir.join("winlux-grow-fs.sh"), helper.as_bytes());
+
+    let mut updated = info.clone();
+    updated.size_gib = new_size_gib;
+    let _ = fs::write(
+        install_dir.join("winlux-meta.json"),
+        serde_json::to_string_pretty(&updated)?,
+    );
+
+    Ok(format!(
+        "Expanded {} from {} GiB -> {} GiB! Linux will automatically resize {} on next boot (older installs: run `sudo bash /mnt/host/.../winlux-grow-fs.sh` once inside Linux).",
+        info.distro_name, info.size_gib, new_size_gib, info.root_fs
+    ))
+}
+
 #[allow(dead_code)]
 fn _keep_io_import(_: io::Error) {}
 
@@ -2437,6 +2526,60 @@ mod tests {
         assert_eq!(u32::from_le_bytes(esl[24..28].try_into().unwrap()), 116); // SignatureSize
         let auth = build_mok_auth_sha256(&esl, "winlux");
         assert_eq!(auth.len(), 32);
+    }
+
+    #[test]
+    fn grow_loop_image_validates_mode_and_updates_meta() {
+        let dir = std::env::temp_dir().join(format!(
+            "winlux_grow_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("test.img");
+        fs::write(&img, vec![0u8; 4096]).unwrap();
+
+        let mut info = InstalledDistro {
+            distro_id: "cachyos".to_string(),
+            distro_name: "CachyOS".to_string(),
+            source_kind: InstallSourceKind::IsoPersistent,
+            iso_path: None,
+            mode: InstallMode::DedicatedDrive,
+            dedicated_disk_number: Some(1),
+            drive_letter: String::new(),
+            install_dir: dir.to_string_lossy().to_string(),
+            loop_image_path: Some(img.to_string_lossy().to_string()),
+            size_gib: 32,
+            root_fs: "ext4".to_string(),
+            efi_dir: "\\EFI\\WinLux-cachyos".to_string(),
+            boot_guid: None,
+            icon_path: String::new(),
+            launcher_cmd: String::new(),
+            desktop_shortcut: None,
+            post_install_script: None,
+            secure_boot: false,
+            installed_at: "unix:0".to_string(),
+        };
+
+        // Dedicated drive must be rejected
+        assert!(grow_loop_image(&info, 1).is_err());
+
+        // Zero growth must be rejected
+        info.mode = InstallMode::LoopNtfs;
+        assert!(grow_loop_image(&info, 0).is_err());
+
+        // +1 GiB growth succeeds and creates winlux-resize-pending + updated winlux-meta.json
+        let msg = grow_loop_image(&info, 1).expect("grow should succeed");
+        assert!(msg.contains("32 GiB -> 33 GiB"));
+        assert_eq!(fs::metadata(&img).unwrap().len(), 4096 + 1024 * 1024 * 1024);
+        assert!(dir.join("winlux-resize-pending").is_file());
+        assert!(dir.join("winlux-grow-fs.sh").is_file());
+        let saved: InstalledDistro =
+            serde_json::from_str(&fs::read_to_string(dir.join("winlux-meta.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved.size_gib, 33);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
